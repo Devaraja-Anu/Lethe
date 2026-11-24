@@ -1,7 +1,7 @@
 # Binaries
 bin/
-lethe
-lethe.exe
+/lethe
+/lethe.exe
 *.exe
 
 # Go test / coverage artifacts

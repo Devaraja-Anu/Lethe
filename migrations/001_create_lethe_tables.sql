@@ -19,6 +19,7 @@ CREATE INDEX IF NOT EXISTS idx_lethe_holds_active
 CREATE TABLE IF NOT EXISTS lethe_audit (
   id            BIGSERIAL PRIMARY KEY,
   run_id        UUID NOT NULL,
+  batch_no      INT NOT NULL,
   entity        TEXT NOT NULL,
   action        TEXT NOT NULL,
   rows_affected INT NOT NULL,
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS lethe_audit (
   dry_run       BOOLEAN NOT NULL,
   error         TEXT,
   started_at    TIMESTAMPTZ NOT NULL,
-  finished_at   TIMESTAMPTZ NOT NULL
+  finished_at   TIMESTAMPTZ NOT NULL,
+  CONSTRAINT uq_lethe_audit_run_batch UNIQUE (run_id, batch_no)
 );
 
 -- Index audit log by run_id to correlate batches across a run

@@ -91,16 +91,31 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 5 (Embedded migrations and owned tables)
+### Step 5: Embedded Migrations and Owned Tables (Completed)
+- **Schema & Tables:**
+  - [migrations/001_create_lethe_tables.sql](file:///C:/Programming/Projects/Lethe/migrations/001_create_lethe_tables.sql): Updated `lethe_audit` with `batch_no` and unique constraint `uq_lethe_audit_run_batch (run_id, batch_no)` alongside `lethe_holds` with active partial index.
+- **Embedded Runner:**
+  - [migrations/migrations.go](file:///C:/Programming/Projects/Lethe/migrations/migrations.go): Compile-time embedding via `//go:embed *.sql`.
+  - Session-level advisory lock `pg_advisory_lock(0x4C455448, 0)` acquired on a dedicated connection to guard migrations.
+  - Automatic `lethe_schema_version` bootstrap and transactional sequential execution.
+  - `EnsureCompatible(ctx, pool)` enforces schema compliance, returning descriptive `ErrSchemaMismatch` if unmigrated or outdated.
+  - `Print(io.Writer)` formats and dumps embedded SQL for dry-run inspection without database connections.
+- **CLI Subcommand:**
+  - [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go): Added CLI entrypoint with `lethe migrate [--db <url>] [--print]` using stdlib `flag` and `log/slog`.
+- **Tests:**
+  - [migrations/migrations_test.go](file:///C:/Programming/Projects/Lethe/migrations/migrations_test.go): Unit tests for loader/printer and full lifecycle integration test (fresh DB migration, idempotency re-run, version verification, constraint validation).
 
-- **Objective:** Embedded migration runner for Lethe's internal tables (`lethe_holds`, `lethe_audit`) with version tracking table and advisory locking.
+---
+
+## 4. Current Active Milestone: Step 6 (Decision Function and Plan Mode)
+
+- **Objective:** Pure decision function `Decide(facts, cutoff) -> (decision, reason)` and read-only count queries for `lethe plan`.
 - **Invariants:**
-  - Forward-only migrations wrapped in a transaction per migration.
-  - Dedicated advisory lock during migration execution to prevent race conditions.
-  - Migration runner refuses to execute if applied schema version does not match engine expectation.
+  - Every row outcome must be accounted for (`EXPIRED`, `HELD_BY_ROW`, `HELD_BY_RULE`, `NULL_TRIGGER`, `ALREADY_ANONYMIZED`, `NOT_YET_EXPIRED`).
+  - Differential testing must prove SQL counts match the pure Go decision function on every fixture row.
 - **Division of Labor:**
-  - **Human Owner:** Migration runner core (`embed.FS`, version table check, transaction management, advisory lock) and migration SQL definitions.
-  - **Agent Role:** CLI wiring (`lethe migrate`), `--print` flag, error messaging, and integration tests.
+  - **Human Owner:** Pure `Decide()` function, read-only SQL count query, and differential test.
+  - **Agent Role:** `lethe plan` CLI formatting, table layout, and additional fixture edge-case rows.
 
 ---
 
