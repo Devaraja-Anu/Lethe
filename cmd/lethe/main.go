@@ -8,8 +8,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"text/tabwriter"
+	"time"
 
+	"github.com/devaraja-anu/lethe/engine"
 	"github.com/devaraja-anu/lethe/migrations"
+	"github.com/devaraja-anu/lethe/policy"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -36,6 +40,11 @@ func main() {
 			slog.Error("migrate command failed", "error", err)
 			os.Exit(1)
 		}
+	case "plan":
+		if err := runPlan(ctx, args); err != nil {
+			slog.Error("plan command failed", "error", err)
+			os.Exit(1)
+		}
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -53,8 +62,8 @@ Usage:
 
 Available Commands:
   migrate       Apply or inspect database migrations for lethe_holds and lethe_audit
+  plan          Compute dry-run breakdown of eligible, held, and NULL-trigger rows
   validate      Validate policy file schema and syntax (coming soon)
-  plan          Compute counts of eligible, held, and NULL-trigger rows (coming soon)
   run           Execute retention dry-run (default) or mutation with --apply (coming soon)
   hold          Manage legal holds (coming soon)
 
@@ -75,10 +84,7 @@ func runMigrate(ctx context.Context, args []string) error {
 		return migrations.Print(os.Stdout)
 	}
 
-	connStr := *dbURL
-	if connStr == "" {
-		connStr = os.Getenv("DATABASE_URL")
-	}
+	connStr := resolveDBURL(*dbURL)
 	if connStr == "" {
 		return fmt.Errorf("database connection string required: pass --db or set DATABASE_URL")
 	}
@@ -106,4 +112,102 @@ func runMigrate(ctx context.Context, args []string) error {
 
 	slog.Info("migrations complete", "applied_count", applied, "current_version", curr)
 	return nil
+}
+
+func runPlan(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("plan", flag.ExitOnError)
+	policyPath := fs.String("p", "policy.yaml", "Path to retention policy YAML file")
+	fs.StringVar(policyPath, "policy", "policy.yaml", "Path to retention policy YAML file")
+	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	// 1. Load and validate policy
+	pol, err := policy.LoadFile(*policyPath)
+	if err != nil {
+		return fmt.Errorf("load policy %q: %w", *policyPath, err)
+	}
+
+	// 2. Connect to database
+	connStr := resolveDBURL(*dbURL)
+	if connStr == "" {
+		return fmt.Errorf("database connection string required: pass --db or set DATABASE_URL")
+	}
+
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		return fmt.Errorf("connect to database: %w", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping database: %w", err)
+	}
+
+	// 3. Ensure migrations are compatible
+	if err := migrations.EnsureCompatible(ctx, pool); err != nil {
+		return fmt.Errorf("schema compatibility check failed: %w", err)
+	}
+
+	// 4. Point-in-time runStart initialization
+	runStart := time.Now().UTC()
+
+	// 5. Compute Retention Summary
+	result, err := engine.Plan(ctx, pool, pol, runStart)
+	if err != nil {
+		return fmt.Errorf("plan calculation failed: %w", err)
+	}
+
+	// 6. Output formatting
+	printPlanResult(result)
+	return nil
+}
+
+func resolveDBURL(flagVal string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	return os.Getenv("DATABASE_URL")
+}
+
+func printPlanResult(res engine.RetentionSummary) {
+	fmt.Printf("\nLethe Retention Plan (Dry-Run)\n")
+	fmt.Printf("Run Start (UTC): %s\n\n", res.RunStart.Format(time.RFC3339))
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "ENTITY\tTABLE\tACTION\tRETENTION\tCUTOFF (UTC)\tTOTAL\tELIGIBLE\tHELD (ROW/RULE)\tNULL TRIGGER\tANONYMIZED")
+
+	var totalRows, totalEligible, totalHeld, totalNullTrigger, totalAnonymized int64
+
+	for _, ep := range res.Entities {
+		totalRows += ep.TotalRows
+		totalEligible += ep.Eligible
+		totalHeld += ep.TotalHeld()
+		totalNullTrigger += ep.NullTrigger
+		totalAnonymized += ep.AlreadyAnonymized
+
+		heldBreakdown := fmt.Sprintf("%d (%d / %d)", ep.TotalHeld(), ep.HeldByRow, ep.HeldByRule)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%d\n",
+			ep.EntityName,
+			ep.TableName,
+			ep.Action,
+			ep.Retention,
+			ep.Cutoff.Format("2006-01-02 15:04:05"),
+			ep.TotalRows,
+			ep.Eligible,
+			heldBreakdown,
+			ep.NullTrigger,
+			ep.AlreadyAnonymized,
+		)
+	}
+	w.Flush()
+
+	fmt.Printf("\nSummary across %d entities:\n", len(res.Entities))
+	fmt.Printf("  Total rows inspected:    %d\n", totalRows)
+	fmt.Printf("  Eligible for processing: %d\n", totalEligible)
+	fmt.Printf("  Protected by holds:      %d\n", totalHeld)
+	fmt.Printf("  Unmatchable (NULL date): %d\n", totalNullTrigger)
+	fmt.Printf("  Already anonymized:      %d\n\n", totalAnonymized)
 }

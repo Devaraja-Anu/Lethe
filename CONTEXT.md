@@ -107,15 +107,29 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 6 (Decision Function and Plan Mode)
+### Step 6: Classification Function and Retention Summary (Plan Mode) (Completed)
+- **Pure Classification:**
+  - [engine/classify.go](file:///C:/Programming/Projects/Lethe/engine/classify.go): Pure, deterministic `Classify(facts, cutoff) -> (Disposition, Reason)` function.
+  - Returns `DispositionProcess` or `DispositionSkip` with reason codes: `EXPIRED`, `HELD_BY_ROW`, `HELD_BY_RULE`, `NULL_TRIGGER`, `ALREADY_ANONYMIZED`, `NOT_YET_EXPIRED`.
+- **Retention Summary Query:**
+  - [engine/plan.go](file:///C:/Programming/Projects/Lethe/engine/plan.go): Single-pass classification using PostgreSQL `COUNT(*) FILTER (WHERE ...)`. Computes `RetentionSummary` across all configured entities with point-in-time `runStart`.
+- **Differential & Adversarial Tests:**
+  - [engine/classify_test.go](file:///C:/Programming/Projects/Lethe/engine/classify_test.go): Unit tests covering all precedence rules, boundary timestamps (exact, -1µs, +1µs), and hold interactions.
+  - [engine/differential_test.go](file:///C:/Programming/Projects/Lethe/engine/differential_test.go): Differential test proving SQL classification counts and candidate IDs match `Classify()` across every fixture row in real PostgreSQL.
+- **CLI Subcommand:**
+  - [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go): Added `lethe plan [-p policy.yaml] [--db <url>]` command with tabular breakdown by entity and summary totals.
 
-- **Objective:** Pure decision function `Decide(facts, cutoff) -> (decision, reason)` and read-only count queries for `lethe plan`.
+---
+
+## 4. Current Active Milestone: Step 7 (Preflight Checks and `lethe validate`)
+
+- **Objective:** Read-only schema verification against live PostgreSQL before any mutation or dry-run.
 - **Invariants:**
-  - Every row outcome must be accounted for (`EXPIRED`, `HELD_BY_ROW`, `HELD_BY_RULE`, `NULL_TRIGGER`, `ALREADY_ANONYMIZED`, `NOT_YET_EXPIRED`).
-  - Differential testing must prove SQL counts match the pure Go decision function on every fixture row.
+  - Foreign Key Preflight: Inspect `pg_constraint` for every FK referencing an entity table. If any inbound foreign key lacks `ON DELETE CASCADE` (`confdeltype = 'c'`) and is not listed in `children`, refuse to run and name the constraint.
+  - Column & Trigger Validation: Verify entity tables exist, primary keys exist, trigger columns exist with timestamp type, and anonymized marker columns exist with timestamp type.
 - **Division of Labor:**
-  - **Human Owner:** Pure `Decide()` function, read-only SQL count query, and differential test.
-  - **Agent Role:** `lethe plan` CLI formatting, table layout, and additional fixture edge-case rows.
+  - **Human Owner:** The `pg_constraint` FK coverage SQL query and the coverage rule.
+  - **Agent Role:** Column/table existence checks via `pg_catalog` / `information_schema`, issue data structures and error formatting, and `lethe validate` CLI wiring.
 
 ---
 
