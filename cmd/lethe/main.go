@@ -14,6 +14,7 @@ import (
 	"github.com/devaraja-anu/lethe/engine"
 	"github.com/devaraja-anu/lethe/migrations"
 	"github.com/devaraja-anu/lethe/policy"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -50,6 +51,11 @@ func main() {
 			slog.Error("validate command failed", "error", err)
 			os.Exit(1)
 		}
+	case "run":
+		if err := runRun(ctx, args); err != nil {
+			slog.Error("run command failed", "error", err)
+			os.Exit(1)
+		}
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -69,7 +75,7 @@ Available Commands:
   migrate       Apply or inspect database migrations for lethe_holds and lethe_audit
   plan          Compute dry-run breakdown of eligible, held, and NULL-trigger rows
   validate      Validate policy file schema and run PostgreSQL preflight checks
-  run           Execute retention dry-run (default) or mutation with --apply (coming soon)
+  run           Execute retention dry-run (default) or mutation with --apply
   hold          Manage legal holds (coming soon)
 
 Run 'lethe <command> -h' for more information about a command.
@@ -219,6 +225,101 @@ func runValidate(ctx context.Context, args []string) error {
 
 	fmt.Printf("Validation passed: %d entity(s) verified against PostgreSQL.\n", len(pol.Entities))
 	return nil
+}
+
+func runRun(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	policyPath := fs.String("p", "policy.yaml", "Path to retention policy YAML file")
+	fs.StringVar(policyPath, "policy", "policy.yaml", "Path to retention policy YAML file")
+	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
+	apply := fs.Bool("apply", false, "Apply deletions/anonymizations (default: dry-run)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	// 1. Load, validate, and hash policy
+	pol, policyHash, err := policy.LoadFileWithHash(*policyPath)
+	if err != nil {
+		return fmt.Errorf("load policy %q: %w", *policyPath, err)
+	}
+
+	// 2. Connect to database
+	connStr := resolveDBURL(*dbURL)
+	if connStr == "" {
+		return fmt.Errorf("database connection string required: pass --db or set DATABASE_URL")
+	}
+
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		return fmt.Errorf("connect to database: %w", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping database: %w", err)
+	}
+
+	// 3. Ensure migrations are compatible
+	if err := migrations.EnsureCompatible(ctx, pool); err != nil {
+		return fmt.Errorf("schema compatibility check failed: %w", err)
+	}
+
+	// 4. Initialize run identity and single point-in-time runStart
+	runID := uuid.New()
+	runStart := time.Now().UTC()
+
+	slog.Info("starting retention run",
+		"run_id", runID.String(),
+		"dry_run", !*apply,
+		"policy_hash", policyHash,
+	)
+
+	// 5. Execute run
+	res, err := engine.Run(ctx, pool, pol, engine.RunOptions{
+		RunID:      runID,
+		RunStart:   runStart,
+		PolicyHash: policyHash,
+		Apply:      *apply,
+	})
+	if err != nil {
+		return err
+	}
+
+	printRunResult(res)
+	return nil
+}
+
+func printRunResult(res engine.RunResult) {
+	mode := "Dry-Run"
+	if !res.DryRun {
+		mode = "Apply"
+	}
+
+	fmt.Printf("\nLethe Retention Run (%s)\n", mode)
+	fmt.Printf("Run ID:          %s\n", res.RunID)
+	fmt.Printf("Run Start (UTC): %s\n", res.RunStart.Format(time.RFC3339))
+	fmt.Printf("Policy Hash:     %s\n\n", res.PolicyHash)
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "BATCH\tENTITY\tTABLE\tACTION\tCUTOFF (UTC)\tWOULD AFFECT\tHELD")
+	for _, er := range res.Entities {
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%d\n",
+			er.BatchNo,
+			er.EntityName,
+			er.TableName,
+			er.Action,
+			er.Cutoff.Format("2006-01-02 15:04:05"),
+			er.RowsAffected,
+			er.RowsHeld,
+		)
+	}
+	w.Flush()
+
+	fmt.Printf("\nSummary:\n")
+	fmt.Printf("  Audit rows written: %d (dry_run=%t)\n", res.BatchesWritten, res.DryRun)
+	fmt.Printf("  Total would affect: %d\n", res.TotalAffected)
+	fmt.Printf("  Total held:         %d\n\n", res.TotalHeld)
 }
 
 func resolveDBURL(flagVal string) string {

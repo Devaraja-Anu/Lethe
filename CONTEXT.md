@@ -133,16 +133,31 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 8 (Dry-Run End-to-End and Audit Writes)
+### Step 8: Dry-Run End-to-End and Audit Writes (Completed)
+- **Policy Hashing:**
+  - [policy/parser.go](file:///C:/Programming/Projects/Lethe/policy/parser.go): Added `LoadFileWithHash(path)` returning the validated policy and SHA-256 hex digest of raw policy bytes.
+- **Audit Writer:**
+  - [audit/audit.go](file:///C:/Programming/Projects/Lethe/audit/audit.go): Added `DBTX` interface (satisfied by `*pgxpool.Pool` and `pgx.Tx`), `Record`, and `Write` inserting PII-free rows into `lethe_audit`.
+- **Dry-Run Engine:**
+  - [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go): Added `Run(ctx, pool, pol, RunOptions)` threading injected `RunID` (UUID), single UTC `RunStart`, `PolicyHash`, and monotonic `batch_no` across entities (`uq_lethe_audit_run_batch`). Enforces `Preflight` before writing `dry_run = true` audit rows and rejects `Apply: true` until Step 9.
+- **CLI Subcommand:**
+  - [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go): Wired `lethe run [-p policy.yaml] [--db <url>] [--apply]` (dry-run by default, non-zero exit on any failure).
+- **Tests:**
+  - [engine/run_test.go](file:///C:/Programming/Projects/Lethe/engine/run_test.go): Unit and PostgreSQL integration tests verifying `dry_run = true` audit rows, `policy_hash`, zero target table mutations, and preflight abort behavior.
 
-- **Objective:** Connect `runStart`, injected `run_id` (UUID), `batch_no`, and `policy_hash` through the engine so `lethe run` (dry-run by default) writes PII-free audit rows to `lethe_audit` marked `dry_run = true` without mutating target data.
-- **Invariants:**
-  - Dry-run by default: `lethe run` must not modify target tables without `--apply`.
-  - Zero PII in `lethe_audit` and structured logs (`log/slog`).
-  - Point-in-time consistency via a single UTC `runStart` parameter.
+---
+
+## 4. Current Active Milestone: Step 9 (Real Delete with Safety Guards)
+
+- **Objective:** Implement the `--apply` deletion path with all safety guards built alongside capability (highest-risk step).
+- **Invariants & Guards:**
+  - Session advisory lock per entity (`pg_try_advisory_lock(0x4C455448, crc32(entity_name))`) on a dedicated connection.
+  - Circuit breakers: `max_rows_per_run` and `max_percent_of_table` evaluated before mutating.
+  - Batched `FOR UPDATE SKIP LOCKED` loop deleting children first, then parent, and writing an audit row inside each batch transaction.
+  - Per-batch `statement_timeout` (`SET LOCAL statement_timeout`) and graceful `context` cancellation.
 - **Division of Labor:**
-  - **Human Owner:** How `runStart`, the injected `run_id`, and `batch_no` flow through the engine.
-  - **Agent Role:** Audit writer plumbing, `policy_hash` calculation, `lethe run` CLI wiring (dry-run default and exit codes), and integration tests.
+  - **Human Owner:** Hand-writes all of Step 9 (apply loop, advisory lock handling, circuit breakers, statement timeout, cancellation).
+  - **Agent Role:** Adversarial review only (attempting to bypass each guard, checking for deadlocks, leaked connections, or wrong-row deletions).
 
 ---
 

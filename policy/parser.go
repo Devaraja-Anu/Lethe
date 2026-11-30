@@ -2,6 +2,8 @@ package policy
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -40,16 +42,23 @@ func Load(r io.Reader) (*Policy, error) {
 
 // LoadFile reads and parses a YAML retention policy from a file path on disk.
 func LoadFile(path string) (*Policy, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open policy file %q: %w", path, err)
-	}
-	defer f.Close()
+	p, _, err := LoadFileWithHash(path)
+	return p, err
+}
 
-	p, err := Load(f)
+// LoadFileWithHash reads and parses a YAML retention policy from a file path on disk,
+// returning both the validated Policy and the lowercase hex SHA-256 digest of the raw file bytes.
+func LoadFileWithHash(path string) (*Policy, string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, "", fmt.Errorf("failed to read policy file %q: %w", path, err)
 	}
 
-	return p, nil
+	p, err := Load(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", fmt.Errorf("%s: %w", path, err)
+	}
+
+	sum := sha256.Sum256(data)
+	return p, hex.EncodeToString(sum[:]), nil
 }
