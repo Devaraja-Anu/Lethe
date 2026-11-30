@@ -45,6 +45,11 @@ func main() {
 			slog.Error("plan command failed", "error", err)
 			os.Exit(1)
 		}
+	case "validate":
+		if err := runValidate(ctx, args); err != nil {
+			slog.Error("validate command failed", "error", err)
+			os.Exit(1)
+		}
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -63,7 +68,7 @@ Usage:
 Available Commands:
   migrate       Apply or inspect database migrations for lethe_holds and lethe_audit
   plan          Compute dry-run breakdown of eligible, held, and NULL-trigger rows
-  validate      Validate policy file schema and syntax (coming soon)
+  validate      Validate policy file schema and run PostgreSQL preflight checks
   run           Execute retention dry-run (default) or mutation with --apply (coming soon)
   hold          Manage legal holds (coming soon)
 
@@ -162,6 +167,57 @@ func runPlan(ctx context.Context, args []string) error {
 
 	// 6. Output formatting
 	printPlanResult(result)
+	return nil
+}
+
+func runValidate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("validate", flag.ExitOnError)
+	policyPath := fs.String("p", "policy.yaml", "Path to retention policy YAML file")
+	fs.StringVar(policyPath, "policy", "policy.yaml", "Path to retention policy YAML file")
+	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	// 1. Load and validate policy YAML
+	pol, err := policy.LoadFile(*policyPath)
+	if err != nil {
+		return fmt.Errorf("load policy %q: %w", *policyPath, err)
+	}
+
+	// 2. Connect to database
+	connStr := resolveDBURL(*dbURL)
+	if connStr == "" {
+		return fmt.Errorf("database connection string required: pass --db or set DATABASE_URL")
+	}
+
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		return fmt.Errorf("connect to database: %w", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping database: %w", err)
+	}
+
+	// 3. Run read-only preflight checks against PostgreSQL
+	issues, err := engine.Preflight(ctx, pool, pol)
+	if err != nil {
+		return fmt.Errorf("preflight check failed: %w", err)
+	}
+
+	if len(issues) > 0 {
+		fmt.Fprintf(os.Stderr, "\nPreflight validation failed (%d issue(s)):\n", len(issues))
+		for _, issue := range issues {
+			fmt.Fprintf(os.Stderr, "  - %s\n", issue.String())
+		}
+		fmt.Fprintln(os.Stderr)
+		return fmt.Errorf("preflight validation failed with %d issue(s)", len(issues))
+	}
+
+	fmt.Printf("Validation passed: %d entity(s) verified against PostgreSQL.\n", len(pol.Entities))
 	return nil
 }
 

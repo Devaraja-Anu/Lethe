@@ -121,15 +121,28 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 7 (Preflight Checks and `lethe validate`)
+### Step 7: Preflight Checks and `lethe validate` (Completed)
+- **Schema & FK Preflight:**
+  - [engine/preflight.go](file:///C:/Programming/Projects/Lethe/engine/preflight.go): `Preflight` and `PreflightEntity` returning structured `[]Issue` diagnostics.
+  - Inspects `pg_catalog` (`pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, `pg_index`) to verify table existence, single-column PK match, `timestamp`/`timestamptz` types for `trigger` and `anonymized_marker`, `anonymize` target column existence and nullability, and `children` table/FK column existence.
+  - Inspects `pg_constraint` (`contype = 'f'`) for inbound foreign keys on delete entities; blocks any FK lacking `ON DELETE CASCADE` (`confdeltype = 'c'`) and not declared in `children`, naming the offending constraint.
+- **CLI Subcommand:**
+  - [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go): Wired `lethe validate [-p policy.yaml] [--db <url>]` with non-zero exit on validation or preflight issues.
+- **Tests:**
+  - [engine/preflight_test.go](file:///C:/Programming/Projects/Lethe/engine/preflight_test.go): Unit and PostgreSQL integration tests covering `RESTRICT` FK rejection, `CASCADE` + `children` coverage, `anonymize` nullability, missing tables/columns, non-timestamp trigger/marker, and composite PK rejection.
 
-- **Objective:** Read-only schema verification against live PostgreSQL before any mutation or dry-run.
+---
+
+## 4. Current Active Milestone: Step 8 (Dry-Run End-to-End and Audit Writes)
+
+- **Objective:** Connect `runStart`, injected `run_id` (UUID), `batch_no`, and `policy_hash` through the engine so `lethe run` (dry-run by default) writes PII-free audit rows to `lethe_audit` marked `dry_run = true` without mutating target data.
 - **Invariants:**
-  - Foreign Key Preflight: Inspect `pg_constraint` for every FK referencing an entity table. If any inbound foreign key lacks `ON DELETE CASCADE` (`confdeltype = 'c'`) and is not listed in `children`, refuse to run and name the constraint.
-  - Column & Trigger Validation: Verify entity tables exist, primary keys exist, trigger columns exist with timestamp type, and anonymized marker columns exist with timestamp type.
+  - Dry-run by default: `lethe run` must not modify target tables without `--apply`.
+  - Zero PII in `lethe_audit` and structured logs (`log/slog`).
+  - Point-in-time consistency via a single UTC `runStart` parameter.
 - **Division of Labor:**
-  - **Human Owner:** The `pg_constraint` FK coverage SQL query and the coverage rule.
-  - **Agent Role:** Column/table existence checks via `pg_catalog` / `information_schema`, issue data structures and error formatting, and `lethe validate` CLI wiring.
+  - **Human Owner:** How `runStart`, the injected `run_id`, and `batch_no` flow through the engine.
+  - **Agent Role:** Audit writer plumbing, `policy_hash` calculation, `lethe run` CLI wiring (dry-run default and exit codes), and integration tests.
 
 ---
 
