@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"hash/crc32"
 	"path/filepath"
 	"testing"
 	"time"
@@ -13,12 +14,74 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestRun_RejectsApplyUntilStep9(t *testing.T) {
-	_, err := engine.Run(context.Background(), nil, &policy.Policy{}, engine.RunOptions{
+func TestRun_RejectsApplyAnonymizeUntilStep11(t *testing.T) {
+	_, err := engine.Run(context.Background(), nil, &policy.Policy{
+		Version: 1,
+		Entities: []policy.EntityPolicy{
+			{
+				Name:   "tickets",
+				Action: policy.ActionAnonymize,
+			},
+		},
+	}, engine.RunOptions{
 		Apply: true,
 	})
 	if err == nil {
-		t.Fatal("expected error when Apply is true, got nil")
+		t.Fatal("expected error when Apply is true for anonymize, got nil")
+	}
+}
+
+func TestCheckCircuitBreakers(t *testing.T) {
+	tests := []struct {
+		name     string
+		defaults policy.Defaults
+		summary  engine.EntitySummary
+		wantErr  bool
+		wantRule string
+	}{
+		{
+			name:     "within both limits",
+			defaults: policy.Defaults{MaxRowsPerRun: 100, MaxPercentOfTable: 20},
+			summary:  engine.EntitySummary{EntityName: "users", TotalRows: 100, Eligible: 20},
+			wantErr:  false,
+		},
+		{
+			name:     "trips max_rows_per_run",
+			defaults: policy.Defaults{MaxRowsPerRun: 10, MaxPercentOfTable: 50},
+			summary:  engine.EntitySummary{EntityName: "users", TotalRows: 100, Eligible: 11},
+			wantErr:  true,
+			wantRule: "max_rows_per_run",
+		},
+		{
+			name:     "trips max_percent_of_table",
+			defaults: policy.Defaults{MaxRowsPerRun: 100, MaxPercentOfTable: 20},
+			summary:  engine.EntitySummary{EntityName: "users", TotalRows: 10, Eligible: 3},
+			wantErr:  true,
+			wantRule: "max_percent_of_table",
+		},
+		{
+			name:     "empty table does not divide by zero",
+			defaults: policy.Defaults{MaxRowsPerRun: 100, MaxPercentOfTable: 20},
+			summary:  engine.EntitySummary{EntityName: "users", TotalRows: 0, Eligible: 0},
+			wantErr:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := engine.CheckCircuitBreakers(tc.defaults, tc.summary)
+			if tc.wantErr {
+				var cbErr *engine.CircuitBreakerError
+				if !errors.As(err, &cbErr) {
+					t.Fatalf("expected *CircuitBreakerError, got %v", err)
+				}
+				if cbErr.Rule != tc.wantRule {
+					t.Errorf("expected rule %q, got %q", tc.wantRule, cbErr.Rule)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }
 
@@ -199,6 +262,178 @@ func TestRun_DryRunAndAudit_Integration(t *testing.T) {
 		}
 		if auditCount != 0 {
 			t.Errorf("expected 0 audit rows on preflight failure, got %d", auditCount)
+		}
+	})
+}
+
+func TestRun_ApplyDelete_Integration(t *testing.T) {
+	pool := getIntegrationPool(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+	if _, err := migrations.Run(ctx, pool); err != nil {
+		t.Fatalf("migrations.Run failed: %v", err)
+	}
+
+	usersEntity := policy.EntityPolicy{
+		Name:       "users",
+		Table:      "users",
+		PrimaryKey: "id",
+		Trigger:    "last_activity_at",
+		Retention:  "3y",
+		Action:     policy.ActionDelete,
+		Children: []policy.Child{
+			{Table: "user_orders", ForeignKeyColumn: "user_id"},
+		},
+		HoldIf: "kyc_verified = true",
+	}
+
+	t.Run("circuit breaker max_rows_per_run aborts before mutation", func(t *testing.T) {
+		pol := &policy.Policy{
+			Version: 1,
+			Defaults: policy.Defaults{
+				BatchSize:         1,
+				MaxRowsPerRun:     1,
+				MaxPercentOfTable: 100,
+			},
+			Entities: []policy.EntityPolicy{usersEntity},
+		}
+
+		var before int64
+		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&before); err != nil {
+			t.Fatalf("count users: %v", err)
+		}
+
+		_, err := engine.Run(ctx, pool, pol, engine.RunOptions{
+			RunID:      uuid.New(),
+			RunStart:   time.Now().UTC(),
+			PolicyHash: "cb-rows",
+			Apply:      true,
+		})
+		var cbErr *engine.CircuitBreakerError
+		if !errors.As(err, &cbErr) || cbErr.Rule != "max_rows_per_run" {
+			t.Fatalf("expected max_rows_per_run CircuitBreakerError, got %v", err)
+		}
+
+		var after int64
+		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&after); err != nil {
+			t.Fatalf("count users after: %v", err)
+		}
+		if after != before {
+			t.Errorf("rows changed despite circuit breaker: before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("circuit breaker max_percent_of_table aborts before mutation", func(t *testing.T) {
+		pol := &policy.Policy{
+			Version: 1,
+			Defaults: policy.Defaults{
+				BatchSize:         10,
+				MaxRowsPerRun:     50000,
+				MaxPercentOfTable: 5,
+			},
+			Entities: []policy.EntityPolicy{usersEntity},
+		}
+
+		_, err := engine.Run(ctx, pool, pol, engine.RunOptions{
+			RunID:      uuid.New(),
+			RunStart:   time.Now().UTC(),
+			PolicyHash: "cb-pct",
+			Apply:      true,
+		})
+		var cbErr *engine.CircuitBreakerError
+		if !errors.As(err, &cbErr) || cbErr.Rule != "max_percent_of_table" {
+			t.Fatalf("expected max_percent_of_table CircuitBreakerError, got %v", err)
+		}
+	})
+
+	t.Run("advisory lock contention aborts overlapping run", func(t *testing.T) {
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire lock conn: %v", err)
+		}
+		defer conn.Release()
+
+		lockKey := int32(crc32.ChecksumIEEE([]byte("users")))
+		var locked bool
+		if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1, $2)", int32(0x4C455448), lockKey).Scan(&locked); err != nil || !locked {
+			t.Fatalf("failed to pre-acquire advisory lock: locked=%v err=%v", locked, err)
+		}
+		defer conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1, $2)", int32(0x4C455448), lockKey)
+
+		pol := &policy.Policy{
+			Version:  1,
+			Defaults: policy.Defaults{BatchSize: 10, MaxRowsPerRun: 50000, MaxPercentOfTable: 100},
+			Entities: []policy.EntityPolicy{usersEntity},
+		}
+
+		_, err = engine.Run(ctx, pool, pol, engine.RunOptions{
+			RunID:      uuid.New(),
+			RunStart:   time.Now().UTC(),
+			PolicyHash: "lock-test",
+			Apply:      true,
+		})
+		if !errors.Is(err, engine.ErrAdvisoryLockHeld) {
+			t.Fatalf("expected ErrAdvisoryLockHeld, got %v", err)
+		}
+	})
+
+	t.Run("apply delete removes eligible users and children, spares held rows", func(t *testing.T) {
+		runStart := time.Now().UTC()
+		planBefore, err := engine.PlanEntity(ctx, pool, usersEntity, runStart)
+		if err != nil {
+			t.Fatalf("PlanEntity before apply: %v", err)
+		}
+		if planBefore.Eligible == 0 {
+			t.Fatal("expected at least 1 eligible user in fixtures")
+		}
+
+		pol := &policy.Policy{
+			Version: 1,
+			Defaults: policy.Defaults{
+				BatchSize:         1, // Force multiple batches to verify monotonic batch_no
+				MaxRowsPerRun:     50000,
+				MaxPercentOfTable: 100,
+			},
+			Entities: []policy.EntityPolicy{usersEntity},
+		}
+
+		runID := uuid.New()
+		res, err := engine.Run(ctx, pool, pol, engine.RunOptions{
+			RunID:      runID,
+			RunStart:   runStart,
+			PolicyHash: "apply-delete-test",
+			Apply:      true,
+		})
+		if err != nil {
+			t.Fatalf("engine.Run apply failed: %v", err)
+		}
+		if res.DryRun {
+			t.Errorf("expected DryRun=false")
+		}
+		if res.TotalAffected != planBefore.Eligible {
+			t.Errorf("expected TotalAffected=%d, got %d", planBefore.Eligible, res.TotalAffected)
+		}
+
+		// Post-run invariant: 0 eligible rows remain.
+		planAfter, err := engine.PlanEntity(ctx, pool, usersEntity, runStart)
+		if err != nil {
+			t.Fatalf("PlanEntity after apply: %v", err)
+		}
+		if planAfter.Eligible != 0 {
+			t.Errorf("post-run invariant violated: %d eligible rows still remain", planAfter.Eligible)
+		}
+		if planAfter.TotalHeld() != planBefore.TotalHeld() {
+			t.Errorf("held rows changed: before=%d after=%d", planBefore.TotalHeld(), planAfter.TotalHeld())
+		}
+
+		// Verify audit rows are dry_run=false.
+		var auditCount int
+		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1 AND dry_run = false", runID).Scan(&auditCount); err != nil {
+			t.Fatalf("count apply audit rows: %v", err)
+		}
+		if auditCount == 0 {
+			t.Errorf("expected >0 apply audit rows, got 0")
 		}
 	})
 }

@@ -301,8 +301,15 @@ func printRunResult(res engine.RunResult) {
 	fmt.Printf("Run Start (UTC): %s\n", res.RunStart.Format(time.RFC3339))
 	fmt.Printf("Policy Hash:     %s\n\n", res.PolicyHash)
 
+	affectCol := "WOULD AFFECT"
+	affectLabel := "Total would affect"
+	if !res.DryRun {
+		affectCol = "AFFECTED"
+		affectLabel = "Total affected    "
+	}
+
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "BATCH\tENTITY\tTABLE\tACTION\tCUTOFF (UTC)\tWOULD AFFECT\tHELD")
+	fmt.Fprintf(w, "BATCH\tENTITY\tTABLE\tACTION\tCUTOFF (UTC)\t%s\tHELD\n", affectCol)
 	for _, er := range res.Entities {
 		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%d\n",
 			er.BatchNo,
@@ -318,7 +325,7 @@ func printRunResult(res engine.RunResult) {
 
 	fmt.Printf("\nSummary:\n")
 	fmt.Printf("  Audit rows written: %d (dry_run=%t)\n", res.BatchesWritten, res.DryRun)
-	fmt.Printf("  Total would affect: %d\n", res.TotalAffected)
+	fmt.Printf("  %s: %d\n", affectLabel, res.TotalAffected)
 	fmt.Printf("  Total held:         %d\n\n", res.TotalHeld)
 }
 
