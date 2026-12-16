@@ -181,12 +181,22 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 12 (Legal Hold CLI — `lethe hold`)
+### Step 12: Legal Hold CLI (`lethe hold`) (Completed)
+- **Package `hold/`:** [hold/hold.go](file:///C:/Programming/Projects/Lethe/hold/hold.go).
+  - Implemented `Hold`, `Status(now)` (`ACTIVE` / `EXPIRED` / `RELEASED`), `ParseUntil` (`YYYY-MM-DD` / `RFC3339`, strictly future UTC), `Add`, `List` (active-only by default or `IncludeInactive`, with optional `Entity` filter), and `Release` (`ErrHoldNotFound` / `ErrHoldAlreadyReleased`).
+- **CLI Subcommands:** [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go).
+  - Wired `lethe hold add`, `lethe hold list`, and `lethe hold release` with `migrations.EnsureCompatible` checks and tabular output.
+- **Tests:** [hold/hold_test.go](file:///C:/Programming/Projects/Lethe/hold/hold_test.go).
+  - Added unit tests (`TestParseUntil`, `TestHoldStatus`) and PostgreSQL integration tests (`TestHold_Integration`) verifying `Add`/`List`/`Release` and end-to-end hold protection + release with `engine.PlanEntity`.
 
-- **Objective:** Implement `lethe hold add`, `lethe hold list`, and `lethe hold release` subcommands over `lethe_holds`.
+---
+
+## 4. Current Active Milestone: Step 13 (Hardening Tests)
+
+- **Objective:** Adversarial integration and scale tests against real PostgreSQL (concurrent runs, crash mid-run + resume, 100k/1M-row `EXPLAIN ANALYZE` index verification, and post-run global invariant).
 - **Division of Labor:**
-  - **Human Owner:** Defines exact semantics of `until` and `released_at` and what an expired hold does.
-  - **Agent Role:** Implements the CLI subcommands, flag parsing, and console table output.
+  - **Human Owner:** Selects and specifies the failure scenarios.
+  - **Agent Role:** Builds synthetic data generators and automates failure injection in test suites.
 
 ---
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/devaraja-anu/lethe/adapter/postgres"
 	"github.com/devaraja-anu/lethe/engine"
+	"github.com/devaraja-anu/lethe/hold"
 	"github.com/devaraja-anu/lethe/migrations"
 	"github.com/devaraja-anu/lethe/policy"
 	"github.com/google/uuid"
@@ -57,6 +58,11 @@ func main() {
 			slog.Error("run command failed", "error", err)
 			os.Exit(1)
 		}
+	case "hold":
+		if err := runHold(ctx, args); err != nil {
+			slog.Error("hold command failed", "error", err)
+			os.Exit(1)
+		}
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -77,7 +83,7 @@ Available Commands:
   plan          Compute dry-run breakdown of eligible, held, and NULL-trigger rows
   validate      Validate policy file schema and run PostgreSQL preflight checks
   run           Execute retention dry-run (default) or mutation with --apply
-  hold          Manage legal holds (coming soon)
+  hold          Manage legal holds (add, list, release)
 
 Run 'lethe <command> -h' for more information about a command.
 `)
@@ -375,4 +381,202 @@ func printPlanResult(res engine.RetentionSummary) {
 	fmt.Printf("  Protected by holds:      %d\n", totalHeld)
 	fmt.Printf("  Unmatchable (NULL date): %d\n", totalNullTrigger)
 	fmt.Printf("  Already anonymized:      %d\n\n", totalAnonymized)
+}
+
+func printHoldUsage() {
+	fmt.Fprintf(os.Stderr, `Manage legal holds in lethe_holds.
+
+Usage:
+  lethe hold <subcommand> [arguments]
+
+Subcommands:
+  add       Place a legal hold on a specific record
+  list      List legal holds (active holds by default; pass --all for all)
+  release   Release an active legal hold by ID
+
+Run 'lethe hold <subcommand> -h' for subcommand flags.
+`)
+}
+
+func runHold(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		printHoldUsage()
+		return fmt.Errorf("hold subcommand required: add, list, or release")
+	}
+
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "add":
+		return runHoldAdd(ctx, subArgs)
+	case "list":
+		return runHoldList(ctx, subArgs)
+	case "release":
+		return runHoldRelease(ctx, subArgs)
+	case "help", "-h", "--help":
+		printHoldUsage()
+		return nil
+	default:
+		printHoldUsage()
+		return fmt.Errorf("unknown hold subcommand %q", sub)
+	}
+}
+
+func connectHoldPool(ctx context.Context, dbFlag string) (*pgxpool.Pool, error) {
+	connStr := resolveDBURL(dbFlag)
+	if connStr == "" {
+		return nil, fmt.Errorf("database connection string required: pass --db or set DATABASE_URL")
+	}
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping database: %w", err)
+	}
+	if err := migrations.EnsureCompatible(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("schema compatibility check failed: %w", err)
+	}
+	return pool, nil
+}
+
+func runHoldAdd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("hold add", flag.ExitOnError)
+	entity := fs.String("entity", "", "Logical entity name (required)")
+	recordID := fs.String("id", "", "Primary key value of the record to hold (required)")
+	reason := fs.String("reason", "", "Reason for the legal hold (required)")
+	basis := fs.String("basis", "", "Legal or regulatory basis (optional, e.g. 'RBI KYC')")
+	untilStr := fs.String("until", "", "Expiration date/time in YYYY-MM-DD or RFC3339 (optional; indefinite if omitted)")
+	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	until, err := hold.ParseUntil(*untilStr, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+
+	pool, err := connectHoldPool(ctx, *dbURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	h, err := hold.Add(ctx, pool, hold.AddParams{
+		Entity:   *entity,
+		RecordID: *recordID,
+		Reason:   *reason,
+		Basis:    *basis,
+		Until:    until,
+	})
+	if err != nil {
+		return err
+	}
+
+	untilDisplay := "indefinite"
+	if h.Until != nil {
+		untilDisplay = h.Until.UTC().Format(time.RFC3339)
+	}
+	basisDisplay := "-"
+	if h.Basis != nil {
+		basisDisplay = *h.Basis
+	}
+	fmt.Printf("Hold #%d created: entity=%s record_id=%s basis=%s until=%s\n",
+		h.ID, h.Entity, h.RecordID, basisDisplay, untilDisplay)
+	return nil
+}
+
+func runHoldList(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("hold list", flag.ExitOnError)
+	entity := fs.String("entity", "", "Filter by entity name (optional)")
+	all := fs.Bool("all", false, "Include expired and released holds")
+	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	pool, err := connectHoldPool(ctx, *dbURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	now := time.Now().UTC()
+	holds, err := hold.List(ctx, pool, hold.ListFilter{
+		Entity:          *entity,
+		IncludeInactive: *all,
+		Now:             now,
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(holds) == 0 {
+		fmt.Println("No matching holds found.")
+		return nil
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "ID\tENTITY\tRECORD_ID\tSTATUS\tREASON\tBASIS\tUNTIL\tCREATED_AT\tRELEASED_AT")
+	for _, h := range holds {
+		basis := "-"
+		if h.Basis != nil {
+			basis = *h.Basis
+		}
+		until := "indefinite"
+		if h.Until != nil {
+			until = h.Until.UTC().Format("2006-01-02 15:04:05")
+		}
+		released := "-"
+		if h.ReleasedAt != nil {
+			released = h.ReleasedAt.UTC().Format("2006-01-02 15:04:05")
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			h.ID,
+			h.Entity,
+			h.RecordID,
+			h.Status(now),
+			h.Reason,
+			basis,
+			until,
+			h.CreatedAt.UTC().Format("2006-01-02 15:04:05"),
+			released,
+		)
+	}
+	w.Flush()
+	return nil
+}
+
+func runHoldRelease(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("hold release", flag.ExitOnError)
+	id := fs.Int64("id", 0, "Hold ID to release (required)")
+	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *id <= 0 {
+		return fmt.Errorf("--id must be a positive hold ID")
+	}
+
+	pool, err := connectHoldPool(ctx, *dbURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	h, err := hold.Release(ctx, pool, *id)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Hold #%d released: entity=%s record_id=%s released_at=%s\n",
+		h.ID, h.Entity, h.RecordID, h.ReleasedAt.UTC().Format(time.RFC3339))
+	return nil
 }
