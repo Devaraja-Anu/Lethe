@@ -147,17 +147,36 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 9 (Real Delete with Safety Guards)
+### Step 9: Real Delete with Safety Guards (Completed)
+- **Implementation:** [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go), [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go).
+  - Session advisory lock per entity (`pg_try_advisory_lock(0x4C455448, crc32(entity_name))`) on a dedicated connection (`pool.Acquire`) with `ErrAdvisoryLockHeld` and `context.Background()`-backed deferred unlock.
+  - Pre-mutation circuit breakers (`CheckCircuitBreakers`): `max_rows_per_run` and integer cross-multiplied `max_percent_of_table`, plus in-loop `remainingCap` defense-in-depth.
+  - Batched `FOR UPDATE SKIP LOCKED` loop deleting `children` first, then parent, and writing a `dry_run = false` `lethe_audit` row inside each batch transaction.
+  - Transaction-local `statement_timeout` (`SELECT set_config('statement_timeout', $1, true)`) and `ctx.Err()` / `signal.NotifyContext` cancellation handling.
+- **Tests:** [engine/run_test.go](file:///C:/Programming/Projects/Lethe/engine/run_test.go).
+  - Unit tests for `CheckCircuitBreakers` and rejecting `--apply` for `anonymize` until Step 11.
+  - Integration tests (`TestRun_ApplyDelete_Integration`) proving `max_rows_per_run`, `max_percent_of_table`, advisory lock contention, end-to-end apply delete + post-run invariant, `statement_timeout` (`57014`) rollback, and context cancellation rollback + advisory lock release.
 
-- **Objective:** Implement the `--apply` deletion path with all safety guards built alongside capability (highest-risk step).
-- **Invariants & Guards:**
-  - Session advisory lock per entity (`pg_try_advisory_lock(0x4C455448, crc32(entity_name))`) on a dedicated connection.
-  - Circuit breakers: `max_rows_per_run` and `max_percent_of_table` evaluated before mutating.
-  - Batched `FOR UPDATE SKIP LOCKED` loop deleting children first, then parent, and writing an audit row inside each batch transaction.
-  - Per-batch `statement_timeout` (`SET LOCAL statement_timeout`) and graceful `context` cancellation.
+---
+
+### Step 10: Extract the Adapter Interface (Completed)
+- **Interface & Types:** [adapter/adapter.go](file:///C:/Programming/Projects/Lethe/adapter/adapter.go).
+  - Defined `Adapter` (`PreflightEntity`, `PlanEntity`, `WriteAudit`, `BeginEntity`) and `EntitySession` (`DeleteBatch`, `Close`), plus `BatchRequest`, `BatchResult`, `Issue`/`IssueKind`, `EntitySummary`/`RetentionSummary`, and `ErrAdvisoryLockHeld`.
+- **PostgreSQL Implementation:** [adapter/postgres/](file:///C:/Programming/Projects/Lethe/adapter/postgres).
+  - Isolated all `pgx` / `pgxpool` / `pgconn` and `sqlsafe` SQL logic in [adapter/postgres/postgres.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/postgres.go), [adapter/postgres/plan.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/plan.go), and [adapter/postgres/preflight.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/preflight.go).
+  - Moved PostgreSQL integration tests (`TestDifferential_PlanMatchesClassify`, `TestPreflight_Integration`, `TestRun_DryRunAndAudit_Integration`, `TestRun_ApplyDelete_Integration`) to `adapter/postgres/`.
+- **Engine & CLI:**
+  - Updated [engine/plan.go](file:///C:/Programming/Projects/Lethe/engine/plan.go), [engine/preflight.go](file:///C:/Programming/Projects/Lethe/engine/preflight.go), [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go), and [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go) to depend on `adapter.Adapter` with zero `pgx` imports in `engine/`.
+  - Added fake-adapter unit tests (`TestRun_Orchestration_FakeAdapter`) in [engine/run_test.go](file:///C:/Programming/Projects/Lethe/engine/run_test.go).
+
+---
+
+## 4. Current Active Milestone: Step 11 (The `anonymize` Action)
+
+- **Objective:** Implement `--apply` for `action: anonymize` with template token substitution (`{id}`), atomic `UPDATE` redaction + `anonymized_marker` timestamp update in the same transaction, and idempotency (`AND <marker> IS NULL`).
 - **Division of Labor:**
-  - **Human Owner:** Hand-writes all of Step 9 (apply loop, advisory lock handling, circuit breakers, statement timeout, cancellation).
-  - **Agent Role:** Adversarial review only (attempting to bypass each guard, checking for deadlocks, leaked connections, or wrong-row deletions).
+  - **Human Owner:** Hand-writes the `UPDATE` logic, marker column handling, and transaction boundaries.
+  - **Agent Role:** Implements and tests `{id}` template substitution and edge-case/idempotency tests.
 
 ---
 

@@ -11,6 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/devaraja-anu/lethe/adapter/postgres"
 	"github.com/devaraja-anu/lethe/engine"
 	"github.com/devaraja-anu/lethe/migrations"
 	"github.com/devaraja-anu/lethe/policy"
@@ -166,7 +167,7 @@ func runPlan(ctx context.Context, args []string) error {
 	runStart := time.Now().UTC()
 
 	// 5. Compute Retention Summary
-	result, err := engine.Plan(ctx, pool, pol, runStart)
+	result, err := engine.Plan(ctx, postgres.New(pool), pol, runStart)
 	if err != nil {
 		return fmt.Errorf("plan calculation failed: %w", err)
 	}
@@ -209,7 +210,7 @@ func runValidate(ctx context.Context, args []string) error {
 	}
 
 	// 3. Run read-only preflight checks against PostgreSQL
-	issues, err := engine.Preflight(ctx, pool, pol)
+	issues, err := engine.Preflight(ctx, postgres.New(pool), pol)
 	if err != nil {
 		return fmt.Errorf("preflight check failed: %w", err)
 	}
@@ -276,7 +277,7 @@ func runRun(ctx context.Context, args []string) error {
 	)
 
 	// 5. Execute run
-	res, err := engine.Run(ctx, pool, pol, engine.RunOptions{
+	res, err := engine.Run(ctx, postgres.New(pool), pol, engine.RunOptions{
 		RunID:      runID,
 		RunStart:   runStart,
 		PolicyHash: policyHash,

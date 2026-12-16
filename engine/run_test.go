@@ -3,19 +3,92 @@ package engine_test
 import (
 	"context"
 	"errors"
-	"hash/crc32"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/devaraja-anu/lethe/adapter"
+	"github.com/devaraja-anu/lethe/audit"
 	"github.com/devaraja-anu/lethe/engine"
-	"github.com/devaraja-anu/lethe/migrations"
 	"github.com/devaraja-anu/lethe/policy"
 	"github.com/google/uuid"
 )
 
+type fakeAdapter struct {
+	preflightIssues []adapter.Issue
+	preflightErr    error
+	summaries       map[string]adapter.EntitySummary
+	audits          []audit.Record
+	beginErr        error
+	session         *fakeSession
+}
+
+func (f *fakeAdapter) PreflightEntity(_ context.Context, entity policy.EntityPolicy) ([]adapter.Issue, error) {
+	if f.preflightErr != nil {
+		return nil, f.preflightErr
+	}
+	var out []adapter.Issue
+	for _, iss := range f.preflightIssues {
+		if iss.Entity == "" || iss.Entity == entity.Name {
+			out = append(out, iss)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeAdapter) PlanEntity(_ context.Context, entity policy.EntityPolicy, runStart time.Time) (adapter.EntitySummary, error) {
+	if s, ok := f.summaries[entity.Name]; ok {
+		return s, nil
+	}
+	ret, _ := entity.RetentionDuration()
+	return adapter.EntitySummary{
+		EntityName: entity.Name,
+		TableName:  entity.Table,
+		Action:     entity.Action,
+		Retention:  entity.Retention,
+		Cutoff:     ret.Cutoff(runStart),
+	}, nil
+}
+
+func (f *fakeAdapter) WriteAudit(_ context.Context, rec audit.Record) error {
+	f.audits = append(f.audits, rec)
+	return nil
+}
+
+func (f *fakeAdapter) BeginEntity(_ context.Context, _ string) (adapter.EntitySession, error) {
+	if f.beginErr != nil {
+		return nil, f.beginErr
+	}
+	if f.session == nil {
+		f.session = &fakeSession{}
+	}
+	return f.session, nil
+}
+
+type fakeSession struct {
+	batchCounts []int
+	idx         int
+	closed      bool
+	requests    []adapter.BatchRequest
+}
+
+func (s *fakeSession) DeleteBatch(_ context.Context, req adapter.BatchRequest) (adapter.BatchResult, error) {
+	s.requests = append(s.requests, req)
+	if s.idx >= len(s.batchCounts) {
+		return adapter.BatchResult{RowsAffected: 0}, nil
+	}
+	n := s.batchCounts[s.idx]
+	s.idx++
+	return adapter.BatchResult{RowsAffected: n}, nil
+}
+
+func (s *fakeSession) Close() error {
+	s.closed = true
+	return nil
+}
+
 func TestRun_RejectsApplyAnonymizeUntilStep11(t *testing.T) {
-	_, err := engine.Run(context.Background(), nil, &policy.Policy{
+	_, err := engine.Run(context.Background(), &fakeAdapter{}, &policy.Policy{
 		Version: 1,
 		Entities: []policy.EntityPolicy{
 			{
@@ -99,341 +172,92 @@ func TestLoadFileWithHash(t *testing.T) {
 	}
 }
 
-func TestRun_DryRunAndAudit_Integration(t *testing.T) {
-	pool := getIntegrationPool(t)
-	defer pool.Close()
-
-	ctx := context.Background()
-	if _, err := migrations.Run(ctx, pool); err != nil {
-		t.Fatalf("migrations.Run failed: %v", err)
+func TestRun_Orchestration_FakeAdapter(t *testing.T) {
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         2,
+			MaxRowsPerRun:     100,
+			MaxPercentOfTable: 100,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "users",
+				Table:      "users",
+				PrimaryKey: "id",
+				Trigger:    "last_activity_at",
+				Retention:  "3y",
+				Action:     policy.ActionDelete,
+			},
+		},
 	}
 
-	strPtr := func(s string) *string { return &s }
-
-	// Record baseline row counts to prove zero mutations occur.
-	tables := []string{"users", "user_sessions", "user_orders", "support_tickets"}
-	beforeCounts := make(map[string]int64, len(tables))
-	for _, tbl := range tables {
-		var cnt int64
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&cnt); err != nil {
-			t.Fatalf("count %s: %v", tbl, err)
-		}
-		beforeCounts[tbl] = cnt
-	}
-
-	t.Run("dry-run writes audit rows and changes no data", func(t *testing.T) {
-		pol := &policy.Policy{
-			Version: 1,
-			Entities: []policy.EntityPolicy{
-				{
-					Name:       "users",
-					Table:      "users",
-					PrimaryKey: "id",
-					Trigger:    "last_activity_at",
-					Retention:  "3y",
-					Action:     policy.ActionDelete,
-					Children: []policy.Child{
-						{Table: "user_orders", ForeignKeyColumn: "user_id"},
-					},
-					HoldIf: "kyc_verified = true",
-				},
-				{
-					Name:             "support_tickets",
-					Table:            "support_tickets",
-					PrimaryKey:       "id",
-					Trigger:          "closed_at",
-					Retention:        "1y",
-					Action:           policy.ActionAnonymize,
-					AnonymizedMarker: "anonymized_at",
-					Anonymize: map[string]*string{
-						"email": strPtr("redacted-{id}@invalid"),
-						"phone": nil,
-						"name":  strPtr("REDACTED"),
-					},
-				},
+	t.Run("dry-run writes audit without opening entity session", func(t *testing.T) {
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				"users": {EntityName: "users", TableName: "users", TotalRows: 10, Eligible: 3, HeldByRow: 1},
 			},
 		}
-
-		runID := uuid.New()
-		runStart := time.Now().UTC()
-		policyHash := "deadbeef0123456789abcdef"
-
-		res, err := engine.Run(ctx, pool, pol, engine.RunOptions{
-			RunID:      runID,
-			RunStart:   runStart,
-			PolicyHash: policyHash,
-			Apply:      false,
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID:      uuid.New(),
+			RunStart:   time.Now().UTC(),
+			PolicyHash: "abc123",
 		})
 		if err != nil {
-			t.Fatalf("engine.Run failed: %v", err)
+			t.Fatalf("dry-run failed: %v", err)
 		}
-		if !res.DryRun {
-			t.Errorf("expected DryRun=true")
+		if !res.DryRun || res.BatchesWritten != 1 || res.TotalAffected != 3 || res.TotalHeld != 1 {
+			t.Fatalf("unexpected dry-run result: %+v", res)
 		}
-		if res.BatchesWritten != 2 {
-			t.Errorf("expected BatchesWritten=2, got %d", res.BatchesWritten)
+		if len(fa.audits) != 1 || !fa.audits[0].DryRun {
+			t.Fatalf("expected 1 dry_run audit, got %+v", fa.audits)
 		}
-
-		// Verify lethe_audit rows match injected runID, monotonic batch_no, dry_run=true, and policyHash.
-		rows, err := pool.Query(ctx, `
-			SELECT batch_no, entity, action, rows_affected, rows_held, policy_hash, dry_run
-			FROM lethe_audit
-			WHERE run_id = $1
-			ORDER BY batch_no ASC
-		`, runID)
-		if err != nil {
-			t.Fatalf("query lethe_audit: %v", err)
-		}
-		defer rows.Close()
-
-		type auditRow struct {
-			batchNo      int
-			entity       string
-			action       string
-			rowsAffected int
-			rowsHeld     int
-			policyHash   string
-			dryRun       bool
-		}
-		var got []auditRow
-		for rows.Next() {
-			var r auditRow
-			if err := rows.Scan(&r.batchNo, &r.entity, &r.action, &r.rowsAffected, &r.rowsHeld, &r.policyHash, &r.dryRun); err != nil {
-				t.Fatalf("scan audit row: %v", err)
-			}
-			got = append(got, r)
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("rows.Err: %v", err)
-		}
-
-		if len(got) != 2 {
-			t.Fatalf("expected 2 audit rows, got %d", len(got))
-		}
-		if got[0].batchNo != 1 || got[0].entity != "users" || !got[0].dryRun || got[0].policyHash != policyHash {
-			t.Errorf("unexpected audit row 0: %+v", got[0])
-		}
-		if got[1].batchNo != 2 || got[1].entity != "support_tickets" || !got[1].dryRun || got[1].policyHash != policyHash {
-			t.Errorf("unexpected audit row 1: %+v", got[1])
-		}
-
-		// Verify zero mutations on all target tables.
-		for _, tbl := range tables {
-			var after int64
-			if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&after); err != nil {
-				t.Fatalf("count %s after run: %v", tbl, err)
-			}
-			if after != beforeCounts[tbl] {
-				t.Errorf("table %s row count changed during dry-run: before=%d after=%d", tbl, beforeCounts[tbl], after)
-			}
+		if fa.session != nil {
+			t.Fatal("expected no entity session opened during dry-run")
 		}
 	})
 
-	t.Run("preflight failure aborts run before writing audit rows", func(t *testing.T) {
-		pol := &policy.Policy{
-			Version: 1,
-			Entities: []policy.EntityPolicy{
-				{
-					Name:       "users",
-					Table:      "users",
-					PrimaryKey: "id",
-					Trigger:    "last_activity_at",
-					Retention:  "3y",
-					Action:     policy.ActionDelete,
-					// Intentionally omit user_orders to trigger preflight failure.
-				},
+	t.Run("apply loops batches monotonically and closes session", func(t *testing.T) {
+		sess := &fakeSession{batchCounts: []int{2, 1}}
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				"users": {EntityName: "users", TableName: "users", TotalRows: 10, Eligible: 3, HeldByRow: 1},
+			},
+			session: sess,
+		}
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID:      uuid.New(),
+			RunStart:   time.Now().UTC(),
+			PolicyHash: "abc123",
+			Apply:      true,
+		})
+		if err != nil {
+			t.Fatalf("apply failed: %v", err)
+		}
+		if res.DryRun || res.TotalAffected != 3 || res.BatchesWritten != 2 {
+			t.Fatalf("unexpected apply result: %+v", res)
+		}
+		if !sess.closed {
+			t.Fatal("expected entity session to be closed")
+		}
+		if len(sess.requests) != 2 || sess.requests[0].BatchNo != 1 || sess.requests[1].BatchNo != 2 {
+			t.Fatalf("unexpected batch requests: %+v", sess.requests)
+		}
+	})
+
+	t.Run("preflight failure aborts before audit or session", func(t *testing.T) {
+		fa := &fakeAdapter{
+			preflightIssues: []adapter.Issue{
+				{Entity: "users", Kind: adapter.IssueUncoveredForeignKey, Message: "uncovered"},
 			},
 		}
-
-		runID := uuid.New()
-		_, err := engine.Run(ctx, pool, pol, engine.RunOptions{
-			RunID:      runID,
-			RunStart:   time.Now().UTC(),
-			PolicyHash: "test-hash",
-		})
+		_, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{Apply: true})
 		var pfErr *engine.PreflightError
 		if !errors.As(err, &pfErr) {
-			t.Fatalf("expected *engine.PreflightError, got %v", err)
+			t.Fatalf("expected PreflightError, got %v", err)
 		}
-
-		var auditCount int
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1", runID).Scan(&auditCount); err != nil {
-			t.Fatalf("count audit rows: %v", err)
-		}
-		if auditCount != 0 {
-			t.Errorf("expected 0 audit rows on preflight failure, got %d", auditCount)
-		}
-	})
-}
-
-func TestRun_ApplyDelete_Integration(t *testing.T) {
-	pool := getIntegrationPool(t)
-	defer pool.Close()
-
-	ctx := context.Background()
-	if _, err := migrations.Run(ctx, pool); err != nil {
-		t.Fatalf("migrations.Run failed: %v", err)
-	}
-
-	usersEntity := policy.EntityPolicy{
-		Name:       "users",
-		Table:      "users",
-		PrimaryKey: "id",
-		Trigger:    "last_activity_at",
-		Retention:  "3y",
-		Action:     policy.ActionDelete,
-		Children: []policy.Child{
-			{Table: "user_orders", ForeignKeyColumn: "user_id"},
-		},
-		HoldIf: "kyc_verified = true",
-	}
-
-	t.Run("circuit breaker max_rows_per_run aborts before mutation", func(t *testing.T) {
-		pol := &policy.Policy{
-			Version: 1,
-			Defaults: policy.Defaults{
-				BatchSize:         1,
-				MaxRowsPerRun:     1,
-				MaxPercentOfTable: 100,
-			},
-			Entities: []policy.EntityPolicy{usersEntity},
-		}
-
-		var before int64
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&before); err != nil {
-			t.Fatalf("count users: %v", err)
-		}
-
-		_, err := engine.Run(ctx, pool, pol, engine.RunOptions{
-			RunID:      uuid.New(),
-			RunStart:   time.Now().UTC(),
-			PolicyHash: "cb-rows",
-			Apply:      true,
-		})
-		var cbErr *engine.CircuitBreakerError
-		if !errors.As(err, &cbErr) || cbErr.Rule != "max_rows_per_run" {
-			t.Fatalf("expected max_rows_per_run CircuitBreakerError, got %v", err)
-		}
-
-		var after int64
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&after); err != nil {
-			t.Fatalf("count users after: %v", err)
-		}
-		if after != before {
-			t.Errorf("rows changed despite circuit breaker: before=%d after=%d", before, after)
-		}
-	})
-
-	t.Run("circuit breaker max_percent_of_table aborts before mutation", func(t *testing.T) {
-		pol := &policy.Policy{
-			Version: 1,
-			Defaults: policy.Defaults{
-				BatchSize:         10,
-				MaxRowsPerRun:     50000,
-				MaxPercentOfTable: 5,
-			},
-			Entities: []policy.EntityPolicy{usersEntity},
-		}
-
-		_, err := engine.Run(ctx, pool, pol, engine.RunOptions{
-			RunID:      uuid.New(),
-			RunStart:   time.Now().UTC(),
-			PolicyHash: "cb-pct",
-			Apply:      true,
-		})
-		var cbErr *engine.CircuitBreakerError
-		if !errors.As(err, &cbErr) || cbErr.Rule != "max_percent_of_table" {
-			t.Fatalf("expected max_percent_of_table CircuitBreakerError, got %v", err)
-		}
-	})
-
-	t.Run("advisory lock contention aborts overlapping run", func(t *testing.T) {
-		conn, err := pool.Acquire(ctx)
-		if err != nil {
-			t.Fatalf("acquire lock conn: %v", err)
-		}
-		defer conn.Release()
-
-		lockKey := int32(crc32.ChecksumIEEE([]byte("users")))
-		var locked bool
-		if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1, $2)", int32(0x4C455448), lockKey).Scan(&locked); err != nil || !locked {
-			t.Fatalf("failed to pre-acquire advisory lock: locked=%v err=%v", locked, err)
-		}
-		defer conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1, $2)", int32(0x4C455448), lockKey)
-
-		pol := &policy.Policy{
-			Version:  1,
-			Defaults: policy.Defaults{BatchSize: 10, MaxRowsPerRun: 50000, MaxPercentOfTable: 100},
-			Entities: []policy.EntityPolicy{usersEntity},
-		}
-
-		_, err = engine.Run(ctx, pool, pol, engine.RunOptions{
-			RunID:      uuid.New(),
-			RunStart:   time.Now().UTC(),
-			PolicyHash: "lock-test",
-			Apply:      true,
-		})
-		if !errors.Is(err, engine.ErrAdvisoryLockHeld) {
-			t.Fatalf("expected ErrAdvisoryLockHeld, got %v", err)
-		}
-	})
-
-	t.Run("apply delete removes eligible users and children, spares held rows", func(t *testing.T) {
-		runStart := time.Now().UTC()
-		planBefore, err := engine.PlanEntity(ctx, pool, usersEntity, runStart)
-		if err != nil {
-			t.Fatalf("PlanEntity before apply: %v", err)
-		}
-		if planBefore.Eligible == 0 {
-			t.Fatal("expected at least 1 eligible user in fixtures")
-		}
-
-		pol := &policy.Policy{
-			Version: 1,
-			Defaults: policy.Defaults{
-				BatchSize:         1, // Force multiple batches to verify monotonic batch_no
-				MaxRowsPerRun:     50000,
-				MaxPercentOfTable: 100,
-			},
-			Entities: []policy.EntityPolicy{usersEntity},
-		}
-
-		runID := uuid.New()
-		res, err := engine.Run(ctx, pool, pol, engine.RunOptions{
-			RunID:      runID,
-			RunStart:   runStart,
-			PolicyHash: "apply-delete-test",
-			Apply:      true,
-		})
-		if err != nil {
-			t.Fatalf("engine.Run apply failed: %v", err)
-		}
-		if res.DryRun {
-			t.Errorf("expected DryRun=false")
-		}
-		if res.TotalAffected != planBefore.Eligible {
-			t.Errorf("expected TotalAffected=%d, got %d", planBefore.Eligible, res.TotalAffected)
-		}
-
-		// Post-run invariant: 0 eligible rows remain.
-		planAfter, err := engine.PlanEntity(ctx, pool, usersEntity, runStart)
-		if err != nil {
-			t.Fatalf("PlanEntity after apply: %v", err)
-		}
-		if planAfter.Eligible != 0 {
-			t.Errorf("post-run invariant violated: %d eligible rows still remain", planAfter.Eligible)
-		}
-		if planAfter.TotalHeld() != planBefore.TotalHeld() {
-			t.Errorf("held rows changed: before=%d after=%d", planBefore.TotalHeld(), planAfter.TotalHeld())
-		}
-
-		// Verify audit rows are dry_run=false.
-		var auditCount int
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1 AND dry_run = false", runID).Scan(&auditCount); err != nil {
-			t.Fatalf("count apply audit rows: %v", err)
-		}
-		if auditCount == 0 {
-			t.Errorf("expected >0 apply audit rows, got 0")
+		if len(fa.audits) != 0 || fa.session != nil {
+			t.Fatal("expected zero audits and no session on preflight failure")
 		}
 	})
 }

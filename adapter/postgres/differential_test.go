@@ -1,4 +1,4 @@
-package engine_test
+package postgres_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devaraja-anu/lethe/adapter/postgres"
 	"github.com/devaraja-anu/lethe/engine"
 	"github.com/devaraja-anu/lethe/migrations"
 	"github.com/devaraja-anu/lethe/policy"
@@ -42,14 +43,12 @@ func getIntegrationPool(t *testing.T) *pgxpool.Pool {
 func setupFixtures(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 
-	// 1. Ensure migrations are up to date
 	_, err := migrations.Run(ctx, pool)
 	if err != nil {
 		t.Fatalf("failed to apply migrations: %v", err)
 	}
 
-	// 2. Load schema
-	schemaSQL, err := os.ReadFile(filepath.Join("..", "testdata", "schema.sql"))
+	schemaSQL, err := os.ReadFile(filepath.Join("..", "..", "testdata", "schema.sql"))
 	if err != nil {
 		t.Fatalf("failed to read testdata/schema.sql: %v", err)
 	}
@@ -57,8 +56,7 @@ func setupFixtures(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		t.Fatalf("failed to execute testdata/schema.sql: %v", err)
 	}
 
-	// 3. Load fixtures
-	fixturesSQL, err := os.ReadFile(filepath.Join("..", "testdata", "fixtures.sql"))
+	fixturesSQL, err := os.ReadFile(filepath.Join("..", "..", "testdata", "fixtures.sql"))
 	if err != nil {
 		t.Fatalf("failed to read testdata/fixtures.sql: %v", err)
 	}
@@ -95,13 +93,11 @@ func TestDifferential_PlanMatchesClassify(t *testing.T) {
 	}
 	cutoff := ret.Cutoff(runStart)
 
-	// 1. Compute Summary via SQL
-	summary, err := engine.PlanEntity(ctx, pool, entity, runStart)
+	summary, err := engine.PlanEntity(ctx, postgres.New(pool), entity, runStart)
 	if err != nil {
 		t.Fatalf("PlanEntity failed: %v", err)
 	}
 
-	// 2. Fetch every row from users with its raw facts
 	rows, err := pool.Query(ctx, `
 		SELECT
 			u.id,
@@ -158,7 +154,6 @@ func TestDifferential_PlanMatchesClassify(t *testing.T) {
 		t.Fatalf("row iteration error: %v", err)
 	}
 
-	// 3. Verify safety net requirement: differential test must cover EVERY reason code
 	allReasons := []engine.Reason{
 		engine.ReasonExpired,
 		engine.ReasonHeldByRow,
@@ -174,7 +169,6 @@ func TestDifferential_PlanMatchesClassify(t *testing.T) {
 		}
 	}
 
-	// 4. Assert SQL Plan counts exactly equal Go Classify() counts
 	if summary.TotalRows != int64(totalRows) {
 		t.Errorf("TotalRows mismatch: SQL summary = %d, Classify = %d", summary.TotalRows, totalRows)
 	}
@@ -197,7 +191,6 @@ func TestDifferential_PlanMatchesClassify(t *testing.T) {
 		t.Errorf("NotYetExpired mismatch: SQL summary = %d, Classify = %d", summary.NotYetExpired, reasonCounts[engine.ReasonNotYetExpired])
 	}
 
-	// 5. Query candidate IDs directly via SQL candidate query and assert exact ID match
 	candidateRows, err := pool.Query(ctx, `
 		SELECT id FROM users
 		WHERE last_activity_at < $1
