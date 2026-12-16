@@ -191,12 +191,21 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 13 (Hardening Tests)
+### Step 13: Hardening Tests (Completed)
+- **Hardening Suite:** [adapter/postgres/hardening_test.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/hardening_test.go).
+  - `TestHardening_ConcurrentRuns`: Verifies two concurrent `engine.Run` goroutines on the same entity result in 1 winner and 1 `ErrAdvisoryLockHeld` with zero double-processing.
+  - `TestHardening_CrashAndResume`: Simulates mid-run cancellation after 3 committed batches (`300` rows) on a `1,000+` row dataset and verifies a resumed run finishes all remaining eligible rows cleanly.
+  - `TestHardening_ScaleAndExplainAnalyze`: Seeds `100,000` rows + `5,000` holds, verifies `EXPLAIN (ANALYZE, BUFFERS)` index usage on `lethe_holds` (`idx_lethe_holds_active`), and deletes `45,000` eligible rows in bounded time (`~3s`).
+  - `TestHardening_PostRunInvariant`: Verifies in SQL after `--apply` that zero non-held expired rows remain unprocessed for both `delete` (`users`) and `anonymize` (`support_tickets`).
 
-- **Objective:** Adversarial integration and scale tests against real PostgreSQL (concurrent runs, crash mid-run + resume, 100k/1M-row `EXPLAIN ANALYZE` index verification, and post-run global invariant).
+---
+
+## 4. Current Active Milestone: Step 14 (Dogfooding, Documentation & Polish)
+
+- **Objective:** Dogfood Lethe against a real staging database and produce the user-facing `README.md`, 15-minute quickstart, troubleshooting guide, and CLI `--help` polish.
 - **Division of Labor:**
-  - **Human Owner:** Selects and specifies the failure scenarios.
-  - **Agent Role:** Builds synthetic data generators and automates failure injection in test suites.
+  - **Human Owner:** Runs against real staging data and verifies behavior.
+  - **Agent Role:** Writes documentation, usage guides, and polishes CLI help output.
 
 ---
 
