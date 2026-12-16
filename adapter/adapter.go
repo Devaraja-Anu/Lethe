@@ -37,6 +37,11 @@ type EntitySession interface {
 	// and writes the corresponding audit record inside the same transaction.
 	DeleteBatch(ctx context.Context, req BatchRequest) (BatchResult, error)
 
+	// AnonymizeBatch executes one transactional batch of atomic in-place redactions
+	// (setting redacted columns and anonymized_marker in the same UPDATE) and writes
+	// the corresponding audit record inside the same transaction.
+	AnonymizeBatch(ctx context.Context, req BatchRequest) (BatchResult, error)
+
 	// Close releases the session advisory lock and underlying connection.
 	Close() error
 }

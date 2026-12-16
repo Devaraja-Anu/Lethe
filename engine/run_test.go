@@ -66,14 +66,25 @@ func (f *fakeAdapter) BeginEntity(_ context.Context, _ string) (adapter.EntitySe
 }
 
 type fakeSession struct {
-	batchCounts []int
-	idx         int
-	closed      bool
-	requests    []adapter.BatchRequest
+	batchCounts  []int
+	idx          int
+	closed       bool
+	requests     []adapter.BatchRequest
+	anonRequests []adapter.BatchRequest
 }
 
 func (s *fakeSession) DeleteBatch(_ context.Context, req adapter.BatchRequest) (adapter.BatchResult, error) {
 	s.requests = append(s.requests, req)
+	if s.idx >= len(s.batchCounts) {
+		return adapter.BatchResult{RowsAffected: 0}, nil
+	}
+	n := s.batchCounts[s.idx]
+	s.idx++
+	return adapter.BatchResult{RowsAffected: n}, nil
+}
+
+func (s *fakeSession) AnonymizeBatch(_ context.Context, req adapter.BatchRequest) (adapter.BatchResult, error) {
+	s.anonRequests = append(s.anonRequests, req)
 	if s.idx >= len(s.batchCounts) {
 		return adapter.BatchResult{RowsAffected: 0}, nil
 	}
@@ -87,20 +98,58 @@ func (s *fakeSession) Close() error {
 	return nil
 }
 
-func TestRun_RejectsApplyAnonymizeUntilStep11(t *testing.T) {
-	_, err := engine.Run(context.Background(), &fakeAdapter{}, &policy.Policy{
+func TestRun_ApplyAnonymize_FakeAdapter(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	sess := &fakeSession{batchCounts: []int{2, 1}}
+	fa := &fakeAdapter{
+		summaries: map[string]adapter.EntitySummary{
+			"tickets": {EntityName: "tickets", TableName: "support_tickets", TotalRows: 10, Eligible: 3},
+		},
+		session: sess,
+	}
+
+	res, err := engine.Run(context.Background(), fa, &policy.Policy{
 		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         2,
+			MaxRowsPerRun:     100,
+			MaxPercentOfTable: 100,
+		},
 		Entities: []policy.EntityPolicy{
 			{
-				Name:   "tickets",
-				Action: policy.ActionAnonymize,
+				Name:             "tickets",
+				Table:            "support_tickets",
+				PrimaryKey:       "id",
+				Trigger:          "closed_at",
+				Retention:        "1y",
+				Action:           policy.ActionAnonymize,
+				AnonymizedMarker: "anonymized_at",
+				Anonymize: map[string]*string{
+					"email": strPtr("redacted-{id}@invalid"),
+					"phone": nil,
+				},
 			},
 		},
 	}, engine.RunOptions{
-		Apply: true,
+		RunID:      uuid.New(),
+		RunStart:   time.Now().UTC(),
+		PolicyHash: "anon-hash",
+		Apply:      true,
 	})
-	if err == nil {
-		t.Fatal("expected error when Apply is true for anonymize, got nil")
+	if err != nil {
+		t.Fatalf("apply anonymize failed: %v", err)
+	}
+	if res.DryRun || res.TotalAffected != 3 || res.BatchesWritten != 2 {
+		t.Fatalf("unexpected apply result: %+v", res)
+	}
+	if !sess.closed {
+		t.Fatal("expected entity session to be closed")
+	}
+	if len(sess.requests) != 0 {
+		t.Fatalf("expected 0 DeleteBatch calls, got %d", len(sess.requests))
+	}
+	if len(sess.anonRequests) != 2 || sess.anonRequests[0].BatchNo != 1 || sess.anonRequests[1].BatchNo != 2 {
+		t.Fatalf("unexpected AnonymizeBatch requests: %+v", sess.anonRequests)
 	}
 }
 

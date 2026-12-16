@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"hash/crc32"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/devaraja-anu/lethe/adapter"
 	"github.com/devaraja-anu/lethe/audit"
 	"github.com/devaraja-anu/lethe/internal/sqlsafe"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -75,6 +78,104 @@ func (s *entitySession) Close() error {
 	return err
 }
 
+func (s *entitySession) beginBatchTx(ctx context.Context, req adapter.BatchRequest) (pgx.Tx, error) {
+	tx, err := s.conn.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin batch %d tx: %w", req.BatchNo, err)
+	}
+
+	timeoutMs := req.StatementTimeout.Milliseconds()
+	if timeoutMs < 1 {
+		timeoutMs = 1
+	}
+	if _, err := tx.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", fmt.Sprintf("%d", timeoutMs)); err != nil {
+		_ = tx.Rollback(context.Background())
+		return nil, fmt.Errorf("set statement_timeout: %w", err)
+	}
+	return tx, nil
+}
+
+func selectBatchIDs(
+	ctx context.Context,
+	tx pgx.Tx,
+	req adapter.BatchRequest,
+	safeTable, safePK, safeTrigger, safeMarker string,
+) ([]any, error) {
+	entity := req.Entity
+
+	holdPredicate := ""
+	if entity.HoldIf != "" {
+		holdPredicate = fmt.Sprintf("AND NOT (%s)", entity.HoldIf)
+	}
+
+	markerPredicate := ""
+	if safeMarker != "" {
+		markerPredicate = fmt.Sprintf("AND %s IS NULL", safeMarker)
+	}
+
+	selectSQL := fmt.Sprintf(`
+		SELECT %s FROM %s
+		WHERE %s IS NOT NULL
+		  AND %s < $1
+		  %s
+		  %s
+		  AND NOT EXISTS (
+		    SELECT 1 FROM lethe_holds h
+		    WHERE h.entity = $2
+		      AND h.record_id = %s.%s::text
+		      AND h.released_at IS NULL
+		      AND (h.until IS NULL OR h.until > $3)
+		  )
+		ORDER BY %s ASC
+		LIMIT $4
+		FOR UPDATE SKIP LOCKED
+	`, safePK, safeTable, safeTrigger, safeTrigger, markerPredicate, holdPredicate, safeTable, safePK, safePK)
+
+	rows, err := tx.Query(ctx, selectSQL, req.Cutoff, entity.Name, req.RunStart, req.Limit)
+	if err != nil {
+		return nil, fmt.Errorf("select batch %d candidates: %w", req.BatchNo, err)
+	}
+
+	var rawIDs []any
+	for rows.Next() {
+		var id any
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan batch %d id: %w", req.BatchNo, err)
+		}
+		rawIDs = append(rawIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate batch %d rows: %w", req.BatchNo, err)
+	}
+	rows.Close()
+	return rawIDs, nil
+}
+
+func commitBatchAudit(ctx context.Context, tx pgx.Tx, req adapter.BatchRequest, batchStart time.Time, affected int) error {
+	rec := audit.Record{
+		RunID:        req.RunID,
+		BatchNo:      req.BatchNo,
+		Entity:       req.Entity.Name,
+		Action:       string(req.Entity.Action),
+		RowsAffected: affected,
+		RowsHeld:     int(req.RowsHeld),
+		Cutoff:       req.Cutoff,
+		PolicyHash:   req.PolicyHash,
+		DryRun:       false,
+		StartedAt:    batchStart,
+		FinishedAt:   time.Now().UTC(),
+	}
+	if err := audit.Write(ctx, tx, rec); err != nil {
+		return fmt.Errorf("write audit batch %d: %w", req.BatchNo, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit batch %d: %w", req.BatchNo, err)
+	}
+	return nil
+}
+
 func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchRequest) (adapter.BatchResult, error) {
 	batchStart := time.Now().UTC()
 	entity := req.Entity
@@ -92,82 +193,21 @@ func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchReques
 		return adapter.BatchResult{}, fmt.Errorf("invalid trigger %q: %w", entity.Trigger, err)
 	}
 
-	tx, err := s.conn.Begin(ctx)
+	tx, err := s.beginBatchTx(ctx, req)
 	if err != nil {
-		return adapter.BatchResult{}, fmt.Errorf("begin batch %d tx: %w", req.BatchNo, err)
+		return adapter.BatchResult{}, err
 	}
 	defer tx.Rollback(context.Background())
 
-	timeoutMs := req.StatementTimeout.Milliseconds()
-	if timeoutMs < 1 {
-		timeoutMs = 1
-	}
-	if _, err := tx.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", fmt.Sprintf("%d", timeoutMs)); err != nil {
-		return adapter.BatchResult{}, fmt.Errorf("set statement_timeout: %w", err)
-	}
-
-	holdPredicate := ""
-	if entity.HoldIf != "" {
-		holdPredicate = fmt.Sprintf("AND NOT (%s)", entity.HoldIf)
-	}
-
-	selectSQL := fmt.Sprintf(`
-		SELECT %s FROM %s
-		WHERE %s IS NOT NULL
-		  AND %s < $1
-		  %s
-		  AND NOT EXISTS (
-		    SELECT 1 FROM lethe_holds h
-		    WHERE h.entity = $2
-		      AND h.record_id = %s.%s::text
-		      AND h.released_at IS NULL
-		      AND (h.until IS NULL OR h.until > $3)
-		  )
-		ORDER BY %s ASC
-		LIMIT $4
-		FOR UPDATE SKIP LOCKED
-	`, safePK, safeTable, safeTrigger, safeTrigger, holdPredicate, safeTable, safePK, safePK)
-
-	rows, err := tx.Query(ctx, selectSQL, req.Cutoff, entity.Name, req.RunStart, req.Limit)
+	rawIDs, err := selectBatchIDs(ctx, tx, req, safeTable, safePK, safeTrigger, "")
 	if err != nil {
-		return adapter.BatchResult{}, fmt.Errorf("select batch %d candidates: %w", req.BatchNo, err)
+		return adapter.BatchResult{}, err
 	}
-
-	var rawIDs []any
-	for rows.Next() {
-		var id any
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return adapter.BatchResult{}, fmt.Errorf("scan batch %d id: %w", req.BatchNo, err)
-		}
-		rawIDs = append(rawIDs, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return adapter.BatchResult{}, fmt.Errorf("iterate batch %d rows: %w", req.BatchNo, err)
-	}
-	rows.Close()
 
 	if len(rawIDs) == 0 {
 		if req.WriteZeroAudit {
-			rec := audit.Record{
-				RunID:        req.RunID,
-				BatchNo:      req.BatchNo,
-				Entity:       entity.Name,
-				Action:       string(entity.Action),
-				RowsAffected: 0,
-				RowsHeld:     int(req.RowsHeld),
-				Cutoff:       req.Cutoff,
-				PolicyHash:   req.PolicyHash,
-				DryRun:       false,
-				StartedAt:    batchStart,
-				FinishedAt:   time.Now().UTC(),
-			}
-			if err := audit.Write(ctx, tx, rec); err != nil {
-				return adapter.BatchResult{}, fmt.Errorf("write zero-row audit batch %d: %w", req.BatchNo, err)
-			}
-			if err := tx.Commit(ctx); err != nil {
-				return adapter.BatchResult{}, fmt.Errorf("commit zero-row batch %d: %w", req.BatchNo, err)
+			if err := commitBatchAudit(ctx, tx, req, batchStart, 0); err != nil {
+				return adapter.BatchResult{}, err
 			}
 		}
 		return adapter.BatchResult{RowsAffected: 0}, nil
@@ -199,29 +239,109 @@ func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchReques
 	}
 
 	deleted := int(tag.RowsAffected())
-
-	rec := audit.Record{
-		RunID:        req.RunID,
-		BatchNo:      req.BatchNo,
-		Entity:       entity.Name,
-		Action:       string(entity.Action),
-		RowsAffected: deleted,
-		RowsHeld:     int(req.RowsHeld),
-		Cutoff:       req.Cutoff,
-		PolicyHash:   req.PolicyHash,
-		DryRun:       false,
-		StartedAt:    batchStart,
-		FinishedAt:   time.Now().UTC(),
-	}
-	if err := audit.Write(ctx, tx, rec); err != nil {
-		return adapter.BatchResult{}, fmt.Errorf("write audit batch %d: %w", req.BatchNo, err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return adapter.BatchResult{}, fmt.Errorf("commit batch %d: %w", req.BatchNo, err)
+	if err := commitBatchAudit(ctx, tx, req, batchStart, deleted); err != nil {
+		return adapter.BatchResult{}, err
 	}
 
 	return adapter.BatchResult{RowsAffected: deleted}, nil
+}
+
+func (s *entitySession) AnonymizeBatch(ctx context.Context, req adapter.BatchRequest) (adapter.BatchResult, error) {
+	batchStart := time.Now().UTC()
+	entity := req.Entity
+
+	if entity.AnonymizedMarker == "" {
+		return adapter.BatchResult{}, fmt.Errorf("anonymized_marker is required for entity %q", entity.Name)
+	}
+	if len(entity.Anonymize) == 0 {
+		return adapter.BatchResult{}, fmt.Errorf("anonymize map is required for entity %q", entity.Name)
+	}
+
+	safeTable, err := sqlsafe.Quote(entity.Table)
+	if err != nil {
+		return adapter.BatchResult{}, fmt.Errorf("invalid table %q: %w", entity.Table, err)
+	}
+	safePK, err := sqlsafe.Quote(entity.PrimaryKey)
+	if err != nil {
+		return adapter.BatchResult{}, fmt.Errorf("invalid primary_key %q: %w", entity.PrimaryKey, err)
+	}
+	safeTrigger, err := sqlsafe.Quote(entity.Trigger)
+	if err != nil {
+		return adapter.BatchResult{}, fmt.Errorf("invalid trigger %q: %w", entity.Trigger, err)
+	}
+	safeMarker, err := sqlsafe.Quote(entity.AnonymizedMarker)
+	if err != nil {
+		return adapter.BatchResult{}, fmt.Errorf("invalid anonymized_marker %q: %w", entity.AnonymizedMarker, err)
+	}
+
+	tx, err := s.beginBatchTx(ctx, req)
+	if err != nil {
+		return adapter.BatchResult{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	rawIDs, err := selectBatchIDs(ctx, tx, req, safeTable, safePK, safeTrigger, safeMarker)
+	if err != nil {
+		return adapter.BatchResult{}, err
+	}
+
+	if len(rawIDs) == 0 {
+		if req.WriteZeroAudit {
+			if err := commitBatchAudit(ctx, tx, req, batchStart, 0); err != nil {
+				return adapter.BatchResult{}, err
+			}
+		}
+		return adapter.BatchResult{RowsAffected: 0}, nil
+	}
+
+	typedIDs := toTypedSlice(rawIDs)
+
+	// Build deterministic, parameterized SET clauses and update anonymized_marker atomically.
+	cols := make([]string, 0, len(entity.Anonymize))
+	for col := range entity.Anonymize {
+		cols = append(cols, col)
+	}
+	sort.Strings(cols)
+
+	args := make([]any, 0, 1+len(cols))
+	args = append(args, typedIDs) // $1
+
+	setClauses := make([]string, 0, len(cols)+1)
+	for _, col := range cols {
+		safeCol, err := sqlsafe.Quote(col)
+		if err != nil {
+			return adapter.BatchResult{}, fmt.Errorf("invalid anonymize column %q: %w", col, err)
+		}
+		val := entity.Anonymize[col]
+		if val == nil {
+			setClauses = append(setClauses, fmt.Sprintf("%s = NULL", safeCol))
+			continue
+		}
+
+		args = append(args, *val)
+		paramIdx := len(args)
+		if strings.Contains(*val, "{id}") {
+			setClauses = append(setClauses, fmt.Sprintf("%s = replace($%d, '{id}', %s::text)", safeCol, paramIdx, safePK))
+		} else {
+			setClauses = append(setClauses, fmt.Sprintf("%s = $%d", safeCol, paramIdx))
+		}
+	}
+	setClauses = append(setClauses, fmt.Sprintf("%s = now()", safeMarker))
+
+	updateSQL := fmt.Sprintf("UPDATE %s SET %s WHERE %s = ANY($1) AND %s IS NULL",
+		safeTable, strings.Join(setClauses, ", "), safePK, safeMarker)
+
+	tag, err := tx.Exec(ctx, updateSQL, args...)
+	if err != nil {
+		return adapter.BatchResult{}, fmt.Errorf("anonymize %q batch %d: %w", entity.Table, req.BatchNo, err)
+	}
+
+	updated := int(tag.RowsAffected())
+	if err := commitBatchAudit(ctx, tx, req, batchStart, updated); err != nil {
+		return adapter.BatchResult{}, err
+	}
+
+	return adapter.BatchResult{RowsAffected: updated}, nil
 }
 
 func toTypedSlice(vals []any) any {

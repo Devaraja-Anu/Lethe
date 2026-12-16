@@ -508,3 +508,156 @@ func TestRun_ApplyDelete_Integration(t *testing.T) {
 		}
 	})
 }
+
+func TestRun_ApplyAnonymize_Integration(t *testing.T) {
+	pool := getIntegrationPool(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	setupFixtures(t, ctx, pool)
+	pg := postgres.New(pool)
+	strPtr := func(s string) *string { return &s }
+
+	ticketsEntity := policy.EntityPolicy{
+		Name:             "support_tickets",
+		Table:            "support_tickets",
+		PrimaryKey:       "id",
+		Trigger:          "closed_at",
+		Retention:        "1y",
+		Action:           policy.ActionAnonymize,
+		AnonymizedMarker: "anonymized_at",
+		Anonymize: map[string]*string{
+			"email": strPtr("redacted-{id}@invalid"),
+			"phone": nil,
+			"name":  strPtr("REDACTED"),
+		},
+	}
+
+	// Add an expired ticket under an active legal hold to verify holds are spared.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO support_tickets (id, email, phone, name, details, closed_at, anonymized_at)
+		VALUES (5, 'held@example.com', '555-999', 'Held User', 'Keep me', now() - INTERVAL '2 years', NULL)
+	`); err != nil {
+		t.Fatalf("insert held ticket: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO lethe_holds (entity, record_id, reason, basis, until)
+		VALUES ('support_tickets', '5', 'Legal Hold', 'Litigation', NULL)
+	`); err != nil {
+		t.Fatalf("insert ticket hold: %v", err)
+	}
+
+	var preExistingAnonAt time.Time
+	if err := pool.QueryRow(ctx, "SELECT anonymized_at FROM support_tickets WHERE id = 4").Scan(&preExistingAnonAt); err != nil {
+		t.Fatalf("query ticket 4 anonymized_at: %v", err)
+	}
+
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         1, // Force multiple batches
+			MaxRowsPerRun:     50000,
+			MaxPercentOfTable: 100,
+		},
+		Entities: []policy.EntityPolicy{ticketsEntity},
+	}
+
+	runStart := time.Now().UTC()
+	runID1 := uuid.New()
+	res1, err := engine.Run(ctx, pg, pol, engine.RunOptions{
+		RunID:      runID1,
+		RunStart:   runStart,
+		PolicyHash: "anon-apply-1",
+		Apply:      true,
+	})
+	if err != nil {
+		t.Fatalf("first anonymize run failed: %v", err)
+	}
+	if res1.DryRun {
+		t.Errorf("expected DryRun=false")
+	}
+	if res1.TotalAffected != 2 {
+		t.Fatalf("expected 2 anonymized tickets (id 1 and 2), got %d", res1.TotalAffected)
+	}
+
+	// Verify redacted fields, {id} interpolation, NULL phone, and non-null anonymized_at.
+	for _, tc := range []struct {
+		id        int64
+		wantEmail string
+	}{
+		{id: 1, wantEmail: "redacted-1@invalid"},
+		{id: 2, wantEmail: "redacted-2@invalid"},
+	} {
+		var email, name, details string
+		var phone *string
+		var anonAt *time.Time
+		if err := pool.QueryRow(ctx, "SELECT email, phone, name, details, anonymized_at FROM support_tickets WHERE id = $1", tc.id).
+			Scan(&email, &phone, &name, &details, &anonAt); err != nil {
+			t.Fatalf("query ticket %d: %v", tc.id, err)
+		}
+		if email != tc.wantEmail {
+			t.Errorf("ticket %d email = %q, want %q", tc.id, email, tc.wantEmail)
+		}
+		if phone != nil {
+			t.Errorf("ticket %d phone = %q, want NULL", tc.id, *phone)
+		}
+		if name != "REDACTED" {
+			t.Errorf("ticket %d name = %q, want REDACTED", tc.id, name)
+		}
+		if anonAt == nil {
+			t.Errorf("ticket %d anonymized_at is NULL, expected timestamp", tc.id)
+		}
+	}
+
+	// Verify unexpired (id=3) and held (id=5) tickets were untouched.
+	var email3, email5 string
+	var anon3, anon5 *time.Time
+	if err := pool.QueryRow(ctx, "SELECT email, anonymized_at FROM support_tickets WHERE id = 3").Scan(&email3, &anon3); err != nil {
+		t.Fatalf("query ticket 3: %v", err)
+	}
+	if email3 != "ticket3@example.com" || anon3 != nil {
+		t.Errorf("unexpired ticket 3 modified: email=%q anonAt=%v", email3, anon3)
+	}
+	if err := pool.QueryRow(ctx, "SELECT email, anonymized_at FROM support_tickets WHERE id = 5").Scan(&email5, &anon5); err != nil {
+		t.Fatalf("query ticket 5: %v", err)
+	}
+	if email5 != "held@example.com" || anon5 != nil {
+		t.Errorf("held ticket 5 modified: email=%q anonAt=%v", email5, anon5)
+	}
+
+	// Verify already-anonymized ticket 4 kept its original anonymized_at timestamp.
+	var postAnonAt4 time.Time
+	if err := pool.QueryRow(ctx, "SELECT anonymized_at FROM support_tickets WHERE id = 4").Scan(&postAnonAt4); err != nil {
+		t.Fatalf("query ticket 4 after run: %v", err)
+	}
+	if !postAnonAt4.Equal(preExistingAnonAt) {
+		t.Errorf("already-anonymized ticket 4 timestamp changed: before=%v after=%v", preExistingAnonAt, postAnonAt4)
+	}
+
+	// Idempotency: second run must affect 0 rows.
+	runID2 := uuid.New()
+	res2, err := engine.Run(ctx, pg, pol, engine.RunOptions{
+		RunID:      runID2,
+		RunStart:   runStart,
+		PolicyHash: "anon-apply-2",
+		Apply:      true,
+	})
+	if err != nil {
+		t.Fatalf("second anonymize run failed: %v", err)
+	}
+	if res2.TotalAffected != 0 {
+		t.Errorf("idempotency violated: second run affected %d rows, want 0", res2.TotalAffected)
+	}
+
+	// Post-run invariant: 0 eligible rows remain.
+	planAfter, err := engine.PlanEntity(ctx, pg, ticketsEntity, runStart)
+	if err != nil {
+		t.Fatalf("PlanEntity after anonymize: %v", err)
+	}
+	if planAfter.Eligible != 0 {
+		t.Errorf("post-run invariant violated: %d eligible rows remain", planAfter.Eligible)
+	}
+}

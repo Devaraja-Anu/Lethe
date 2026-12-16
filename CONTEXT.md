@@ -171,12 +171,22 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 11 (The `anonymize` Action)
+### Step 11: The `anonymize` Action (Completed)
+- **Interface & Engine:** [adapter/adapter.go](file:///C:/Programming/Projects/Lethe/adapter/adapter.go), [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go).
+  - Added `AnonymizeBatch` to `adapter.EntitySession` and generalized `applyEntity` to dispatch `ActionDelete` and `ActionAnonymize` through the shared advisory lock, circuit breaker, `remainingCap`, and cancellation guards.
+- **PostgreSQL Implementation:** [adapter/postgres/postgres.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/postgres.go).
+  - Implemented `AnonymizeBatch` with `AND <anonymized_marker> IS NULL` candidate selection (`FOR UPDATE SKIP LOCKED`), parameterized `SET` clauses supporting `NULL`, string literals, and `{id}` interpolation (`replace($n, '{id}', <pk>::text)`), and atomic `<anonymized_marker> = now()` in the same `UPDATE` statement + in-transaction `lethe_audit` write.
+- **Tests:** [engine/run_test.go](file:///C:/Programming/Projects/Lethe/engine/run_test.go), [adapter/postgres/run_test.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/run_test.go).
+  - Added `TestRun_ApplyAnonymize_FakeAdapter` and `TestRun_ApplyAnonymize_Integration` verifying `{id}` interpolation, `NULL` redaction, untouched unexpired/held/already-anonymized rows, and second-run idempotency.
 
-- **Objective:** Implement `--apply` for `action: anonymize` with template token substitution (`{id}`), atomic `UPDATE` redaction + `anonymized_marker` timestamp update in the same transaction, and idempotency (`AND <marker> IS NULL`).
+---
+
+## 4. Current Active Milestone: Step 12 (Legal Hold CLI — `lethe hold`)
+
+- **Objective:** Implement `lethe hold add`, `lethe hold list`, and `lethe hold release` subcommands over `lethe_holds`.
 - **Division of Labor:**
-  - **Human Owner:** Hand-writes the `UPDATE` logic, marker column handling, and transaction boundaries.
-  - **Agent Role:** Implements and tests `{id}` template substitution and edge-case/idempotency tests.
+  - **Human Owner:** Defines exact semantics of `until` and `released_at` and what an expired hold does.
+  - **Agent Role:** Implements the CLI subcommands, flag parsing, and console table output.
 
 ---
 

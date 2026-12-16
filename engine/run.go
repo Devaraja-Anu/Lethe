@@ -95,14 +95,6 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 		opts.StatementTimeout = DefaultStatementTimeout
 	}
 
-	if opts.Apply {
-		for _, e := range pol.Entities {
-			if e.Action == policy.ActionAnonymize {
-				return RunResult{}, fmt.Errorf("--apply for action %q (entity %q) is not yet implemented (scheduled for Step 11)", e.Action, e.Name)
-			}
-		}
-	}
-
 	// 1. Preflight safety check before any planning, locking, or audit writes.
 	issues, err := Preflight(ctx, a, pol)
 	if err != nil {
@@ -168,7 +160,7 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 			continue
 		}
 
-		er, err := applyDeleteEntity(ctx, a, pol.Defaults, entity, opts, &batchNo)
+		er, err := applyEntity(ctx, a, pol.Defaults, entity, opts, &batchNo)
 		if err != nil {
 			return result, fmt.Errorf("apply entity %q: %w", entity.Name, err)
 		}
@@ -216,7 +208,7 @@ func resolveBatchSize(defaults policy.Defaults, entity policy.EntityPolicy) int 
 	return policy.DefaultBatchSize
 }
 
-func applyDeleteEntity(
+func applyEntity(
 	ctx context.Context,
 	a adapter.Adapter,
 	defaults policy.Defaults,
@@ -266,7 +258,7 @@ func applyDeleteEntity(
 		}
 
 		nextBatch := *batchNo + 1
-		res, err := sess.DeleteBatch(ctx, adapter.BatchRequest{
+		req := adapter.BatchRequest{
 			Entity:           entity,
 			Cutoff:           summary.Cutoff,
 			RunStart:         opts.RunStart,
@@ -277,7 +269,17 @@ func applyDeleteEntity(
 			PolicyHash:       opts.PolicyHash,
 			RowsHeld:         summary.TotalHeld(),
 			WriteZeroAudit:   totalDeleted == 0,
-		})
+		}
+
+		var res adapter.BatchResult
+		switch entity.Action {
+		case policy.ActionDelete:
+			res, err = sess.DeleteBatch(ctx, req)
+		case policy.ActionAnonymize:
+			res, err = sess.AnonymizeBatch(ctx, req)
+		default:
+			return EntityRunResult{}, fmt.Errorf("unsupported action %q", entity.Action)
+		}
 		if err != nil {
 			return EntityRunResult{}, err
 		}
