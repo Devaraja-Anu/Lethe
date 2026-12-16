@@ -73,7 +73,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `Lethe — Safe, auditable data retention for PostgreSQL.
+	fmt.Fprintf(os.Stderr, `Lethe — Safe, auditable data retention for PostgreSQL (dry-run by default).
 
 Usage:
   lethe <command> [arguments]
@@ -84,6 +84,13 @@ Available Commands:
   validate      Validate policy file schema and run PostgreSQL preflight checks
   run           Execute retention dry-run (default) or mutation with --apply
   hold          Manage legal holds (add, list, release)
+
+Environment:
+  DATABASE_URL  PostgreSQL connection string (overridden by --db)
+
+Exit Codes:
+  0             Success
+  non-zero      Validation failure, preflight issue, guard trip, or batch error
 
 Run 'lethe <command> -h' for more information about a command.
 `)

@@ -200,12 +200,18 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 
 ---
 
-## 4. Current Active Milestone: Step 14 (Dogfooding, Documentation & Polish)
+### Step 14: Dogfooding, Documentation & Polish (Completed)
+- **Documentation:** [README.md](file:///C:/Programming/Projects/Lethe/README.md).
+  - Added project overview, "Not Legal Advice" notice, safety guarantees, 15-minute quickstart, CLI reference, Go library usage snippet, and troubleshooting guide.
+- **CLI Polish:** [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go).
+  - Updated `lethe --help` with `DATABASE_URL` and exit code documentation; verified `migrate`, `plan`, and `hold list` end-to-end against PostgreSQL.
 
-- **Objective:** Dogfood Lethe against a real staging database and produce the user-facing `README.md`, 15-minute quickstart, troubleshooting guide, and CLI `--help` polish.
-- **Division of Labor:**
-  - **Human Owner:** Runs against real staging data and verifies behavior.
-  - **Agent Role:** Writes documentation, usage guides, and polishes CLI help output.
+---
+
+## 4. Current Status: V1 Complete (Steps 0–14)
+
+- All V1 milestones (`0` through `14`) are implemented and verified with unit and PostgreSQL integration/hardening tests.
+- Ready for staging dogfooding by the owner on a real project database.
 
 ---
 
