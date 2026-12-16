@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: lethe_test
+          POSTGRES_USER: lethe
+          POSTGRES_PASSWORD: lethe_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U lethe -d lethe_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (unit + PostgreSQL integration)
+        env:
+          DATABASE_URL: postgres://lethe:lethe_password@localhost:5432/lethe_test?sslmode=disable
+        run: go test -v -p 1 -race -count=1 ./...
