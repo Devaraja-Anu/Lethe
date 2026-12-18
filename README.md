@@ -89,9 +89,10 @@ Connection strings are passed via `--db` or `DATABASE_URL` (never stored in `pol
 | `lethe validate -p policy.yaml [--db <url>]` | Validate YAML schema and run PostgreSQL catalog/FK preflight |
 | `lethe plan -p policy.yaml [--db <url>]` | Print read-only counts (`eligible`, `held`, `null trigger`, `anonymized`) |
 | `lethe run -p policy.yaml [--db <url>] [--apply] [--up-to-cap] [--batch-pause 100ms] [--actor <name>]` | Execute retention policy (dry-run by default; `--apply` mutates) |
-| `lethe hold add --entity <e> --id <pk> --reason <r> [--basis <b>] [--until <YYYY-MM-DD\|RFC3339>]` | Place a legal hold on a record |
-| `lethe hold list [--entity <e>] [--all]` | List active holds (or `--all` for expired/released) |
-| `lethe hold release --id <hold_id>` | Release an active hold (`released_at = now()`) |
+| `lethe hold add (--entity <e> [-p policy.yaml] \| [--schema <s>] --table <t>) --id <pk> --reason <r> [--basis <b>] [--until <YYYY-MM-DD\|RFC3339>] [--actor <name>]` | Place a legal hold on a record |
+| `lethe hold list [--entity <e>] [--schema <s>] [--table <t>] [--all]` | List active holds (or `--all` for expired/released) |
+| `lethe hold release --id <hold_id> [--actor <name>]` | Release an active hold (`released_at = now()`) |
+| `lethe version` / `lethe --version` | Print the Lethe CLI version |
 
 See [POLICY.md](POLICY.md) for the complete `policy.yaml` specification, [schema/policy.schema.json](schema/policy.schema.json) for IDE autocompletion, and [OPERATIONS.md](OPERATIONS.md) for scheduling, alerting, and partial-run recovery.
 
@@ -198,7 +199,7 @@ GRANT SELECT, UPDATE (email, phone, name, anonymized_at) ON support_tickets TO l
 - **`advisory lock already held by another run`:**
   Another `lethe run --apply` is currently processing the same entity. Wait for it to finish before retrying.
 - **`circuit breaker "max_rows_per_run" / "max_percent_of_table" tripped`:**
-  More rows are eligible than your safety cap allows. Inspect `lethe plan` to verify the retention cutoff and `hold_if` predicate before raising limits in `defaults`.
+  More rows are eligible than your safety cap allows. Inspect `lethe plan` to verify the retention cutoff and `hold_if` predicate; if draining an expected backlog, pass `--up-to-cap` or raise limits in `defaults`.
 - **High `NULL TRIGGER` count in `lethe plan`:**
   Rows with `trigger IS NULL` never match `< cutoff` and are skipped. Backfill or clean up null timestamps in the application if those rows should expire.
 
