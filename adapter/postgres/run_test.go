@@ -661,3 +661,171 @@ func TestRun_ApplyAnonymize_Integration(t *testing.T) {
 		t.Errorf("post-run invariant violated: %d eligible rows remain", planAfter.Eligible)
 	}
 }
+
+func TestRun_AuditTableCounts_Integration(t *testing.T) {
+	pool := getIntegrationPool(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	setupFixtures(t, ctx, pool)
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `
+			DROP TABLE IF EXISTS audit_cnt_grandchild;
+			DROP TABLE IF EXISTS audit_cnt_direct_cascade;
+			DROP TABLE IF EXISTS audit_cnt_child;
+			DROP TABLE IF EXISTS audit_cnt_parent;
+		`)
+	})
+
+	_, err := pool.Exec(ctx, `
+		CREATE TABLE audit_cnt_parent (
+			id         BIGINT PRIMARY KEY,
+			created_at TIMESTAMPTZ NOT NULL
+		);
+		CREATE TABLE audit_cnt_child (
+			id        BIGINT PRIMARY KEY,
+			parent_id BIGINT NOT NULL REFERENCES audit_cnt_parent(id) ON DELETE RESTRICT
+		);
+		CREATE TABLE audit_cnt_grandchild (
+			id       BIGINT PRIMARY KEY,
+			child_id BIGINT NOT NULL REFERENCES audit_cnt_child(id) ON DELETE CASCADE
+		);
+		CREATE TABLE audit_cnt_direct_cascade (
+			id        BIGINT PRIMARY KEY,
+			parent_id BIGINT NOT NULL REFERENCES audit_cnt_parent(id) ON DELETE CASCADE
+		);
+
+		INSERT INTO audit_cnt_parent (id, created_at) VALUES
+			(1, '2020-01-01T00:00:00Z'),
+			(2, '2020-01-02T00:00:00Z'),
+			(3, '2026-01-01T00:00:00Z'); -- not expired
+
+		-- Parent 1: 2 children, 3 grandchildren, 1 direct cascade
+		-- Parent 2: 1 child, 0 grandchildren, 2 direct cascades
+		-- Parent 3: 1 child, 1 grandchild, 1 direct cascade (untouched)
+		INSERT INTO audit_cnt_child (id, parent_id) VALUES
+			(10, 1), (11, 1), (20, 2), (30, 3);
+		INSERT INTO audit_cnt_grandchild (id, child_id) VALUES
+			(100, 10), (101, 10), (102, 11), (300, 30);
+		INSERT INTO audit_cnt_direct_cascade (id, parent_id) VALUES
+			(1000, 1), (2000, 2), (2001, 2), (3000, 3);
+	`)
+	if err != nil {
+		t.Fatalf("create audit count test tables: %v", err)
+	}
+
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         10,
+			MaxRowsPerRun:     100,
+			MaxPercentOfTable: 90,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "audit_cnt_parent",
+				Table:      "audit_cnt_parent",
+				PrimaryKey: "id",
+				Trigger:    "created_at",
+				Retention:  "1y",
+				Action:     policy.ActionDelete,
+				Children: []policy.Child{
+					{Table: "audit_cnt_child", ForeignKeyColumn: "parent_id"},
+				},
+			},
+		},
+	}
+
+	runID := uuid.New()
+	runStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	pg := postgres.New(pool)
+	res, err := engine.Run(ctx, pg, pol, engine.RunOptions{
+		RunID:      runID,
+		RunStart:   runStart,
+		PolicyHash: "audit-table-counts",
+		Actor:      "batch2-auditor",
+		Apply:      true,
+	})
+	if err != nil {
+		t.Fatalf("engine.Run failed: %v", err)
+	}
+	if res.TotalAffected != 2 {
+		t.Fatalf("TotalAffected = %d, want 2", res.TotalAffected)
+	}
+
+	var recordedActor *string
+	if err := pool.QueryRow(ctx, "SELECT actor FROM lethe_audit WHERE run_id = $1 LIMIT 1", runID).Scan(&recordedActor); err != nil {
+		t.Fatalf("query lethe_audit.actor: %v", err)
+	}
+	if recordedActor == nil || *recordedActor != "batch2-auditor" {
+		t.Fatalf("lethe_audit.actor = %v, want batch2-auditor", recordedActor)
+	}
+
+	// Verify append-only protection on lethe_audit and lethe_audit_tables.
+	for _, stmt := range []string{
+		"UPDATE lethe_audit SET rows_affected = 999 WHERE run_id = $1",
+		"DELETE FROM lethe_audit WHERE run_id = $1",
+	} {
+		if _, err := pool.Exec(ctx, stmt, runID); err == nil {
+			t.Fatalf("expected append-only trigger to reject %q", stmt)
+		}
+	}
+	for _, stmt := range []string{
+		"UPDATE lethe_audit_tables SET rows_affected = 999",
+		"DELETE FROM lethe_audit_tables",
+		"TRUNCATE lethe_audit_tables",
+		"TRUNCATE lethe_audit CASCADE",
+	} {
+		if _, err := pool.Exec(ctx, stmt); err == nil {
+			t.Fatalf("expected append-only trigger to reject %q", stmt)
+		}
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT t.table_name, t.role, SUM(t.rows_affected)
+		FROM lethe_audit_tables t
+		JOIN lethe_audit a ON a.id = t.audit_id
+		WHERE a.run_id = $1
+		GROUP BY t.table_name, t.role
+	`, runID)
+	if err != nil {
+		t.Fatalf("query lethe_audit_tables: %v", err)
+	}
+	defer rows.Close()
+
+	type key struct {
+		table string
+		role  string
+	}
+	got := make(map[key]int64)
+	for rows.Next() {
+		var tbl, role string
+		var cnt int64
+		if err := rows.Scan(&tbl, &role, &cnt); err != nil {
+			t.Fatalf("scan lethe_audit_tables: %v", err)
+		}
+		got[key{tbl, role}] = cnt
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate lethe_audit_tables: %v", err)
+	}
+
+	want := map[key]int64{
+		{"audit_cnt_parent", "root"}:            2,
+		{"audit_cnt_child", "child"}:            3,
+		{"audit_cnt_grandchild", "cascade"}:     3,
+		{"audit_cnt_direct_cascade", "cascade"}: 3,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d table count entries (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("lethe_audit_tables[%v] = %d, want %d", k, got[k], w)
+		}
+	}
+}

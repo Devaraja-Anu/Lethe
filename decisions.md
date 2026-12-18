@@ -162,3 +162,23 @@ This document records the architectural and design decisions made during the pla
   Dry-run previously skipped `CheckCircuitBreakers`, allowing CI or pre-flight dry-runs to pass even when `--apply` would immediately abort.
 - **Decision:**
   Dry-run evaluates `CheckCircuitBreakers` for every entity, writes the `dry_run = true` `lethe_audit` row with the breaker message in `error`, continues evaluating remaining entities, and exits non-zero with `CircuitBreakerError`.
+
+---
+
+## Decision 11: Per-Table Audit Counts (`lethe_audit_tables`)
+
+- **Status:** Accepted
+- **Context:**
+  `lethe_audit.rows_affected` only tracked parent rows, hiding how many `children` and `ON DELETE CASCADE` descendant rows were removed in a batch.
+- **Decision:**
+  Migration `003_audit_table_counts.sql` adds `lethe_audit_tables (audit_id, table_schema, table_name, role, rows_affected)` with `role IN ('root', 'child', 'cascade')`. In `DeleteBatch`, `ON DELETE CASCADE` descendants are counted along `descendantEdges` inside the batch transaction before deleting `children` or the parent, and all table counts are written atomically in the same transaction as `lethe_audit`.
+
+---
+
+## Decision 12: Append-Only Audit Triggers & Actor Attribution
+
+- **Status:** Accepted
+- **Context:**
+  Audit rows and legal hold mutations lacked operator attribution, and `lethe_audit` could be modified or truncated by the database owner role.
+- **Decision:**
+  Migration `004_actor_and_append_only_audit.sql` adds `created_by`/`released_by` to `lethe_holds`, `actor` to `lethe_audit` (resolved from `--actor`, `LETHE_ACTOR`, or OS username), and `BEFORE UPDATE OR DELETE` / `BEFORE TRUNCATE` triggers (`lethe_prevent_audit_mutation`) on `lethe_audit` and `lethe_audit_tables` so audit records cannot be mutated or deleted.

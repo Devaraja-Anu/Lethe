@@ -213,12 +213,17 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 - **Hold Locking, Validation & Backfill:** [hold/hold.go](file:///C:/Programming/Projects/Lethe/hold/hold.go) acquires `pg_advisory_xact_lock(0x4C484C44, 1)` with `lock_timeout` in `READ COMMITTED` and verifies target record existence; [adapter/postgres/postgres.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/postgres.go) takes `pg_advisory_xact_lock_shared(0x4C484C44, 1)` in `READ COMMITTED` per batch and implements `ResolveHolds` backfill/refusal.
 - **Cascade Preflight & Descendant Holds:** [adapter/postgres/descendants.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/descendants.go), [adapter/postgres/preflight.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/preflight.go), [adapter/postgres/plan.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/plan.go) traverse `ON DELETE CASCADE` and `children` edges for transitive FK preflight and descendant hold protection.
 
+### Post-V1 Batch 2: Provable Behavior (Completed)
+- **Per-Table Audit Counts (Migration 003):** [migrations/003_audit_table_counts.sql](file:///C:/Programming/Projects/Lethe/migrations/003_audit_table_counts.sql), [audit/audit.go](file:///C:/Programming/Projects/Lethe/audit/audit.go), [adapter/postgres/descendants.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/descendants.go), [adapter/postgres/postgres.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/postgres.go) record `root`, `child`, and `ON DELETE CASCADE` (`cascade`) row counts into `lethe_audit_tables` inside each batch transaction.
+- **Failed & Aborted Run Auditing:** [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go) records error rows in `lethe_audit` for preflight failures (`_preflight`), lock contention, circuit breaker trips, batch failures, and context cancellations using a detached timeout context.
+- **Actor Attribution & Append-Only Audit (Migration 004):** [migrations/004_actor_and_append_only_audit.sql](file:///C:/Programming/Projects/Lethe/migrations/004_actor_and_append_only_audit.sql), [hold/hold.go](file:///C:/Programming/Projects/Lethe/hold/hold.go), [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go) add `created_by`/`released_by` on `lethe_holds`, `actor` on `lethe_audit` (`--actor`, `LETHE_ACTOR`, OS user), and `BEFORE UPDATE OR DELETE` / `BEFORE TRUNCATE` append-only triggers on `lethe_audit` and `lethe_audit_tables` (`ExpectedSchemaVersion = 4`).
+
 ---
 
-## 4. Current Status: Post-V1 Backlog (Batch 1 Complete, Batch 2 Next)
+## 4. Current Status: Post-V1 Backlog (Batch 2 Complete, Batch 3 Next)
 
-- Batch 1 (Correctness) is complete and passes all unit and live PostgreSQL integration tests (`go test -p 1 -count=1 ./...`).
-- Next up: **Batch 2 — Provable Behavior** (see [BACKLOG.md](file:///C:/Programming/Projects/Lethe/BACKLOG.md)).
+- Batch 2 (Provable Behavior) is complete and passes all unit and live PostgreSQL integration tests (`go test -p 1 -count=1 ./...`).
+- Next up: **Batch 3 — Fit for Real Databases** (see [BACKLOG.md](file:///C:/Programming/Projects/Lethe/BACKLOG.md)).
 
 ---
 

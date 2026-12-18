@@ -76,10 +76,15 @@ type fakeSession struct {
 	closed       bool
 	requests     []adapter.BatchRequest
 	anonRequests []adapter.BatchRequest
+	batchErr     error
+	failAtCall   int
 }
 
 func (s *fakeSession) DeleteBatch(_ context.Context, req adapter.BatchRequest) (adapter.BatchResult, error) {
 	s.requests = append(s.requests, req)
+	if s.batchErr != nil && len(s.requests) == s.failAtCall {
+		return adapter.BatchResult{}, s.batchErr
+	}
 	if s.idx >= len(s.batchCounts) {
 		return adapter.BatchResult{RowsAffected: 0}, nil
 	}
@@ -256,6 +261,7 @@ func TestRun_Orchestration_FakeAdapter(t *testing.T) {
 			RunID:      uuid.New(),
 			RunStart:   time.Now().UTC(),
 			PolicyHash: "abc123",
+			Actor:      "ci-runner",
 		})
 		if err != nil {
 			t.Fatalf("dry-run failed: %v", err)
@@ -263,8 +269,8 @@ func TestRun_Orchestration_FakeAdapter(t *testing.T) {
 		if !res.DryRun || res.BatchesWritten != 1 || res.TotalAffected != 3 || res.TotalHeld != 1 {
 			t.Fatalf("unexpected dry-run result: %+v", res)
 		}
-		if len(fa.audits) != 1 || !fa.audits[0].DryRun {
-			t.Fatalf("expected 1 dry_run audit, got %+v", fa.audits)
+		if len(fa.audits) != 1 || !fa.audits[0].DryRun || fa.audits[0].Actor != "ci-runner" {
+			t.Fatalf("expected 1 dry_run audit with actor=ci-runner, got %+v", fa.audits)
 		}
 		if fa.session != nil {
 			t.Fatal("expected no entity session opened during dry-run")
@@ -283,6 +289,7 @@ func TestRun_Orchestration_FakeAdapter(t *testing.T) {
 			RunID:      uuid.New(),
 			RunStart:   time.Now().UTC(),
 			PolicyHash: "abc123",
+			Actor:      "ops-user",
 			Apply:      true,
 		})
 		if err != nil {
@@ -294,12 +301,12 @@ func TestRun_Orchestration_FakeAdapter(t *testing.T) {
 		if !sess.closed {
 			t.Fatal("expected entity session to be closed")
 		}
-		if len(sess.requests) != 2 || sess.requests[0].BatchNo != 1 || sess.requests[1].BatchNo != 2 {
+		if len(sess.requests) != 2 || sess.requests[0].BatchNo != 1 || sess.requests[1].BatchNo != 2 || sess.requests[0].Actor != "ops-user" {
 			t.Fatalf("unexpected batch requests: %+v", sess.requests)
 		}
 	})
 
-	t.Run("preflight failure aborts before audit or session", func(t *testing.T) {
+	t.Run("preflight failure writes _preflight audit without opening session", func(t *testing.T) {
 		fa := &fakeAdapter{
 			preflightIssues: []adapter.Issue{
 				{Entity: "users", Kind: adapter.IssueUncoveredForeignKey, Message: "uncovered"},
@@ -310,8 +317,11 @@ func TestRun_Orchestration_FakeAdapter(t *testing.T) {
 		if !errors.As(err, &pfErr) {
 			t.Fatalf("expected PreflightError, got %v", err)
 		}
-		if len(fa.audits) != 0 || fa.session != nil {
-			t.Fatal("expected zero audits and no session on preflight failure")
+		if fa.session != nil {
+			t.Fatal("expected no session on preflight failure")
+		}
+		if len(fa.audits) != 1 || fa.audits[0].Entity != "_preflight" || fa.audits[0].Error == nil {
+			t.Fatalf("expected 1 _preflight error audit, got %+v", fa.audits)
 		}
 	})
 
@@ -372,6 +382,110 @@ func TestRun_Orchestration_FakeAdapter(t *testing.T) {
 		}
 		if !fa.audits[1].DryRun || fa.audits[1].Error != nil {
 			t.Fatalf("expected second audit to record dry_run=true and nil error, got %+v", fa.audits[1])
+		}
+	})
+}
+
+func TestRun_FailureAudit_FakeAdapter(t *testing.T) {
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         2,
+			MaxRowsPerRun:     5,
+			MaxPercentOfTable: 50,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "users",
+				Table:      "users",
+				PrimaryKey: "id",
+				Trigger:    "last_activity_at",
+				Retention:  "3y",
+				Action:     policy.ActionDelete,
+			},
+		},
+	}
+
+	t.Run("BeginEntity failure records audit", func(t *testing.T) {
+		fa := &fakeAdapter{beginErr: engine.ErrAdvisoryLockHeld}
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID: uuid.New(),
+			Apply: true,
+		})
+		if !errors.Is(err, engine.ErrAdvisoryLockHeld) {
+			t.Fatalf("expected ErrAdvisoryLockHeld, got %v", err)
+		}
+		if res.BatchesWritten != 1 || len(fa.audits) != 1 {
+			t.Fatalf("expected 1 failure audit, got batches=%d audits=%+v", res.BatchesWritten, fa.audits)
+		}
+		if fa.audits[0].Error == nil || fa.audits[0].DryRun || fa.audits[0].BatchNo != 1 {
+			t.Fatalf("unexpected failure audit record: %+v", fa.audits[0])
+		}
+	})
+
+	t.Run("apply circuit breaker trip records audit", func(t *testing.T) {
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				"users": {EntityName: "users", TableName: "users", TotalRows: 100, Eligible: 10, HeldByRow: 2},
+			},
+		}
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID: uuid.New(),
+			Apply: true,
+		})
+		var cbErr *engine.CircuitBreakerError
+		if !errors.As(err, &cbErr) {
+			t.Fatalf("expected CircuitBreakerError, got %v", err)
+		}
+		if res.BatchesWritten != 1 || len(fa.audits) != 1 {
+			t.Fatalf("expected 1 failure audit, got batches=%d audits=%+v", res.BatchesWritten, fa.audits)
+		}
+		if fa.audits[0].Error == nil || fa.audits[0].RowsHeld != 2 {
+			t.Fatalf("unexpected breaker audit record: %+v", fa.audits[0])
+		}
+	})
+
+	t.Run("mid-run batch failure increments batch_no and records audit", func(t *testing.T) {
+		boom := errors.New("statement timeout")
+		sess := &fakeSession{
+			batchCounts: []int{2, 2},
+			batchErr:    boom,
+			failAtCall:  2,
+		}
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				"users": {EntityName: "users", TableName: "users", TotalRows: 100, Eligible: 4},
+			},
+			session: sess,
+		}
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID: uuid.New(),
+			Apply: true,
+		})
+		if !errors.Is(err, boom) {
+			t.Fatalf("expected boom error, got %v", err)
+		}
+		if res.BatchesWritten != 2 || len(fa.audits) != 1 {
+			t.Fatalf("expected BatchesWritten=2 and 1 failure audit, got batches=%d audits=%+v", res.BatchesWritten, fa.audits)
+		}
+		if fa.audits[0].BatchNo != 2 || fa.audits[0].Error == nil {
+			t.Fatalf("expected failure audit at batch_no=2, got %+v", fa.audits[0])
+		}
+	})
+
+	t.Run("cancelled context still records abort audit", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fa := &fakeAdapter{}
+		res, err := engine.Run(ctx, fa, pol, engine.RunOptions{
+			RunID: uuid.New(),
+			Apply: true,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if res.BatchesWritten != 1 || len(fa.audits) != 1 || fa.audits[0].Error == nil {
+			t.Fatalf("expected 1 abort audit, got batches=%d audits=%+v", res.BatchesWritten, fa.audits)
 		}
 	})
 }

@@ -27,7 +27,7 @@ const (
 	MigrationLockKey int32 = 0
 
 	// ExpectedSchemaVersion is the latest schema version expected by the Lethe binary.
-	ExpectedSchemaVersion = 2
+	ExpectedSchemaVersion = 4
 )
 
 // Migration represents a single parsed database migration script.

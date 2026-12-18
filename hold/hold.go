@@ -55,7 +55,9 @@ type Hold struct {
 	Basis       *string
 	Until       *time.Time
 	CreatedAt   time.Time
+	CreatedBy   *string
 	ReleasedAt  *time.Time
+	ReleasedBy  *string
 }
 
 // Status computes whether the hold is active, expired, or released at now.
@@ -105,6 +107,7 @@ type AddParams struct {
 	Reason      string
 	Basis       string
 	Until       *time.Time
+	Actor       string
 	LockTimeout time.Duration
 }
 
@@ -149,6 +152,11 @@ func Add(ctx context.Context, pool *pgxpool.Pool, p AddParams) (Hold, error) {
 	var basisPtr *string
 	if b := strings.TrimSpace(p.Basis); b != "" {
 		basisPtr = &b
+	}
+
+	var actorPtr *string
+	if a := strings.TrimSpace(p.Actor); a != "" {
+		actorPtr = &a
 	}
 
 	var untilPtr *time.Time
@@ -267,11 +275,11 @@ func Add(ctx context.Context, pool *pgxpool.Pool, p AddParams) (Hold, error) {
 
 	var h Hold
 	err = tx.QueryRow(ctx, `
-		INSERT INTO lethe_holds (entity, table_schema, table_name, record_id, reason, basis, until)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, released_at
-	`, entityPtr, tableSchema, tableName, recordID, reason, basisPtr, untilPtr).Scan(
-		&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
+		INSERT INTO lethe_holds (entity, table_schema, table_name, record_id, reason, basis, until, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, created_by, released_at, released_by
+	`, entityPtr, tableSchema, tableName, recordID, reason, basisPtr, untilPtr, actorPtr).Scan(
+		&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.CreatedBy, &h.ReleasedAt, &h.ReleasedBy,
 	)
 	if err != nil {
 		return Hold{}, fmt.Errorf("insert lethe_holds: %w", err)
@@ -320,7 +328,7 @@ func List(ctx context.Context, pool *pgxpool.Pool, f ListFilter) ([]Hold, error)
 	}
 
 	query := `
-		SELECT id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, released_at
+		SELECT id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, created_by, released_at, released_by
 		FROM lethe_holds
 	`
 	if len(conditions) > 0 {
@@ -338,7 +346,7 @@ func List(ctx context.Context, pool *pgxpool.Pool, f ListFilter) ([]Hold, error)
 	for rows.Next() {
 		var h Hold
 		if err := rows.Scan(
-			&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
+			&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.CreatedBy, &h.ReleasedAt, &h.ReleasedBy,
 		); err != nil {
 			return nil, fmt.Errorf("scan lethe_holds: %w", err)
 		}
@@ -352,19 +360,30 @@ func List(ctx context.Context, pool *pgxpool.Pool, f ListFilter) ([]Hold, error)
 
 // Release marks an active hold as released by setting released_at = now().
 func Release(ctx context.Context, pool *pgxpool.Pool, id int64) (Hold, error) {
+	return ReleaseBy(ctx, pool, id, "")
+}
+
+// ReleaseBy marks an active hold as released by setting released_at = now() and released_by = actor.
+func ReleaseBy(ctx context.Context, pool *pgxpool.Pool, id int64, actor string) (Hold, error) {
 	if id <= 0 {
 		return Hold{}, fmt.Errorf("hold id must be positive, got %d", id)
+	}
+
+	var actorPtr *string
+	if a := strings.TrimSpace(actor); a != "" {
+		actorPtr = &a
 	}
 
 	var h Hold
 	err := pool.QueryRow(ctx, `
 		UPDATE lethe_holds
-		SET released_at = now()
+		SET released_at = now(),
+		    released_by = $2
 		WHERE id = $1
 		  AND released_at IS NULL
-		RETURNING id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, released_at
-	`, id).Scan(
-		&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
+		RETURNING id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, created_by, released_at, released_by
+	`, id, actorPtr).Scan(
+		&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.CreatedBy, &h.ReleasedAt, &h.ReleasedBy,
 	)
 	if err == nil {
 		return h, nil

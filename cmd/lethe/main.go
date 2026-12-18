@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"os/user"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -247,6 +249,7 @@ func runRun(ctx context.Context, args []string) error {
 	fs.StringVar(policyPath, "policy", "policy.yaml", "Path to retention policy YAML file")
 	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
 	apply := fs.Bool("apply", false, "Apply deletions/anonymizations (default: dry-run)")
+	actor := fs.String("actor", "", "Operator or process identity recorded in lethe_audit (defaults to LETHE_ACTOR or OS user)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -282,11 +285,13 @@ func runRun(ctx context.Context, args []string) error {
 	// 4. Initialize run identity and single point-in-time runStart
 	runID := uuid.New()
 	runStart := time.Now().UTC()
+	resolvedActor := resolveActor(*actor)
 
 	slog.Info("starting retention run",
 		"run_id", runID.String(),
 		"dry_run", !*apply,
 		"policy_hash", policyHash,
+		"actor", resolvedActor,
 	)
 
 	// 5. Execute run
@@ -294,6 +299,7 @@ func runRun(ctx context.Context, args []string) error {
 		RunID:      runID,
 		RunStart:   runStart,
 		PolicyHash: policyHash,
+		Actor:      resolvedActor,
 		Apply:      *apply,
 	})
 	if err != nil {
@@ -349,6 +355,19 @@ func printRunResult(res engine.RunResult) {
 	fmt.Printf("  Audit rows written: %d (dry_run=%t)\n", res.BatchesWritten, res.DryRun)
 	fmt.Printf("  %s: %d\n", affectLabel, res.TotalAffected)
 	fmt.Printf("  Total held:         %d\n\n", res.TotalHeld)
+}
+
+func resolveActor(flagVal string) string {
+	if a := strings.TrimSpace(flagVal); a != "" {
+		return a
+	}
+	if a := strings.TrimSpace(os.Getenv("LETHE_ACTOR")); a != "" {
+		return a
+	}
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return "unknown"
 }
 
 func resolveDBURL(flagVal string) string {
@@ -468,6 +487,7 @@ func runHoldAdd(ctx context.Context, args []string) error {
 	reason := fs.String("reason", "", "Reason for the legal hold (required)")
 	basis := fs.String("basis", "", "Legal or regulatory basis (optional, e.g. 'RBI KYC')")
 	untilStr := fs.String("until", "", "Expiration date/time in YYYY-MM-DD or RFC3339 (optional; indefinite if omitted)")
+	actor := fs.String("actor", "", "Operator identity recorded as created_by (defaults to LETHE_ACTOR or OS user)")
 	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
 
 	if err := fs.Parse(args); err != nil {
@@ -522,6 +542,7 @@ func runHoldAdd(ctx context.Context, args []string) error {
 		Reason:      *reason,
 		Basis:       *basis,
 		Until:       until,
+		Actor:       resolveActor(*actor),
 	})
 	if err != nil {
 		return err
@@ -580,7 +601,7 @@ func runHoldList(ctx context.Context, args []string) error {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "ID\tTABLE\tENTITY\tRECORD_ID\tSTATUS\tREASON\tBASIS\tUNTIL\tCREATED_AT\tRELEASED_AT")
+	fmt.Fprintln(w, "ID\tTABLE\tENTITY\tRECORD_ID\tSTATUS\tREASON\tBASIS\tUNTIL\tCREATED_BY\tCREATED_AT\tRELEASED_BY\tRELEASED_AT")
 	for _, h := range holds {
 		entityDisplay := "-"
 		if h.Entity != nil {
@@ -598,11 +619,19 @@ func runHoldList(ctx context.Context, args []string) error {
 		if h.Until != nil {
 			until = h.Until.UTC().Format("2006-01-02 15:04:05")
 		}
+		createdBy := "-"
+		if h.CreatedBy != nil {
+			createdBy = *h.CreatedBy
+		}
+		releasedBy := "-"
+		if h.ReleasedBy != nil {
+			releasedBy = *h.ReleasedBy
+		}
 		released := "-"
 		if h.ReleasedAt != nil {
 			released = h.ReleasedAt.UTC().Format("2006-01-02 15:04:05")
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			h.ID,
 			tableDisplay,
 			entityDisplay,
@@ -611,7 +640,9 @@ func runHoldList(ctx context.Context, args []string) error {
 			h.Reason,
 			basis,
 			until,
+			createdBy,
 			h.CreatedAt.UTC().Format("2006-01-02 15:04:05"),
+			releasedBy,
 			released,
 		)
 	}
@@ -622,6 +653,7 @@ func runHoldList(ctx context.Context, args []string) error {
 func runHoldRelease(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("hold release", flag.ExitOnError)
 	id := fs.Int64("id", 0, "Hold ID to release (required)")
+	actor := fs.String("actor", "", "Operator identity recorded as released_by (defaults to LETHE_ACTOR or OS user)")
 	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
 
 	if err := fs.Parse(args); err != nil {
@@ -637,7 +669,7 @@ func runHoldRelease(ctx context.Context, args []string) error {
 	}
 	defer pool.Close()
 
-	h, err := hold.Release(ctx, pool, *id)
+	h, err := hold.ReleaseBy(ctx, pool, *id, resolveActor(*actor))
 	if err != nil {
 		return err
 	}

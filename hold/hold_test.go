@@ -160,14 +160,18 @@ func TestHold_Integration(t *testing.T) {
 		PrimaryKey: "id",
 		RecordID:   "1",
 		Reason:     "Tax Audit 2026",
-		Basis:    "Income Tax Act",
-		Until:    &until,
+		Basis:      "Income Tax Act",
+		Until:      &until,
+		Actor:      "legal-counsel",
 	})
 	if err != nil {
 		t.Fatalf("hold.Add failed: %v", err)
 	}
 	if added.ID <= 0 || added.Basis == nil || *added.Basis != "Income Tax Act" {
 		t.Fatalf("unexpected added hold: %+v", added)
+	}
+	if added.CreatedBy == nil || *added.CreatedBy != "legal-counsel" {
+		t.Fatalf("expected CreatedBy=legal-counsel, got %v", added.CreatedBy)
 	}
 
 	// Verify user 1 is now protected in PlanEntity.
@@ -199,12 +203,18 @@ func TestHold_Integration(t *testing.T) {
 	}
 
 	// 3. Release the hold and verify idempotency/error cases.
-	released, err := hold.Release(ctx, pool, added.ID)
+	released, err := hold.ReleaseBy(ctx, pool, added.ID, "compliance-lead")
 	if err != nil {
-		t.Fatalf("hold.Release failed: %v", err)
+		t.Fatalf("hold.ReleaseBy failed: %v", err)
 	}
 	if released.ReleasedAt == nil {
 		t.Fatal("expected ReleasedAt to be populated")
+	}
+	if released.ReleasedBy == nil || *released.ReleasedBy != "compliance-lead" {
+		t.Fatalf("expected ReleasedBy=compliance-lead, got %v", released.ReleasedBy)
+	}
+	if released.CreatedBy == nil || *released.CreatedBy != "legal-counsel" {
+		t.Fatalf("expected CreatedBy=legal-counsel preserved, got %v", released.CreatedBy)
 	}
 
 	// Releasing again should return ErrHoldAlreadyReleased.

@@ -38,6 +38,7 @@ type RunOptions struct {
 	RunID            uuid.UUID
 	RunStart         time.Time
 	PolicyHash       string
+	Actor            string
 	Apply            bool
 	StatementTimeout time.Duration
 }
@@ -97,13 +98,18 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 		opts.StatementTimeout = DefaultStatementTimeout
 	}
 
+	batchNo := 0
+
 	// 1. Preflight safety check before any planning, locking, or audit writes.
 	issues, err := Preflight(ctx, a, pol)
 	if err != nil {
-		return RunResult{}, fmt.Errorf("preflight check failed: %w", err)
+		writeFailureAudit(a, opts, &batchNo, "_preflight", "preflight", opts.RunStart, opts.RunStart, 0, err)
+		return RunResult{RunID: opts.RunID, RunStart: opts.RunStart, PolicyHash: opts.PolicyHash, DryRun: !opts.Apply, BatchesWritten: batchNo}, fmt.Errorf("preflight check failed: %w", err)
 	}
 	if len(issues) > 0 {
-		return RunResult{}, &PreflightError{Issues: issues}
+		pfErr := &PreflightError{Issues: issues}
+		writeFailureAudit(a, opts, &batchNo, "_preflight", "preflight", opts.RunStart, opts.RunStart, 0, pfErr)
+		return RunResult{RunID: opts.RunID, RunStart: opts.RunStart, PolicyHash: opts.PolicyHash, DryRun: !opts.Apply, BatchesWritten: batchNo}, pfErr
 	}
 
 	result := RunResult{
@@ -115,10 +121,11 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 	}
 
 	// 2. Monotonic batch_no shared across all entities under opts.RunID.
-	batchNo := 0
 	var breakerErrs []error
 	for _, entity := range pol.Entities {
 		if err := ctx.Err(); err != nil {
+			writeFailureAudit(a, opts, &batchNo, entity.Name, string(entity.Action), entityCutoff(entity, opts.RunStart), opts.RunStart, 0, err)
+			result.BatchesWritten = batchNo
 			return result, err
 		}
 
@@ -127,6 +134,8 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 
 			summary, err := PlanEntity(ctx, a, entity, opts.RunStart)
 			if err != nil {
+				writeFailureAudit(a, opts, &batchNo, entity.Name, string(entity.Action), entityCutoff(entity, opts.RunStart), entityStart, 0, err)
+				result.BatchesWritten = batchNo
 				return result, fmt.Errorf("dry-run entity %q: %w", entity.Name, err)
 			}
 
@@ -150,6 +159,7 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 				PolicyHash:   opts.PolicyHash,
 				DryRun:       true,
 				Error:        errPtr,
+				Actor:        opts.Actor,
 				StartedAt:    entityStart,
 				FinishedAt:   time.Now().UTC(),
 			}
@@ -174,13 +184,13 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 		}
 
 		er, err := applyEntity(ctx, a, pol.Defaults, entity, opts, &batchNo)
+		result.BatchesWritten = batchNo
 		if err != nil {
 			return result, fmt.Errorf("apply entity %q: %w", entity.Name, err)
 		}
 		result.Entities = append(result.Entities, er)
 		result.TotalAffected += er.RowsAffected
 		result.TotalHeld += er.RowsHeld
-		result.BatchesWritten = batchNo
 	}
 
 	if len(breakerErrs) > 0 {
@@ -225,6 +235,48 @@ func resolveBatchSize(defaults policy.Defaults, entity policy.EntityPolicy) int 
 	return policy.DefaultBatchSize
 }
 
+func entityCutoff(entity policy.EntityPolicy, runStart time.Time) time.Time {
+	if dur, err := entity.RetentionDuration(); err == nil {
+		return dur.Cutoff(runStart)
+	}
+	return runStart
+}
+
+// writeFailureAudit records a failed or aborted step into lethe_audit using a detached
+// timeout context so cancellations and timeouts still leave an audit trail.
+func writeFailureAudit(
+	a adapter.Adapter,
+	opts RunOptions,
+	batchNo *int,
+	entityName, action string,
+	cutoff, startedAt time.Time,
+	rowsHeld int64,
+	cause error,
+) {
+	if cause == nil {
+		return
+	}
+	*batchNo++
+	errMsg := cause.Error()
+	auditCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = a.WriteAudit(auditCtx, audit.Record{
+		RunID:        opts.RunID,
+		BatchNo:      *batchNo,
+		Entity:       entityName,
+		Action:       action,
+		RowsAffected: 0,
+		RowsHeld:     int(rowsHeld),
+		Cutoff:       cutoff,
+		PolicyHash:   opts.PolicyHash,
+		DryRun:       !opts.Apply,
+		Error:        &errMsg,
+		Actor:        opts.Actor,
+		StartedAt:    startedAt,
+		FinishedAt:   time.Now().UTC(),
+	})
+}
+
 func applyEntity(
 	ctx context.Context,
 	a adapter.Adapter,
@@ -233,9 +285,13 @@ func applyEntity(
 	opts RunOptions,
 	batchNo *int,
 ) (EntityRunResult, error) {
+	entityStart := time.Now().UTC()
+	fallbackCutoff := entityCutoff(entity, opts.RunStart)
+
 	// 1. Acquire a session-scoped advisory lock for this entity.
 	sess, err := a.BeginEntity(ctx, entity.Name)
 	if err != nil {
+		writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), fallbackCutoff, entityStart, 0, err)
 		return EntityRunResult{}, err
 	}
 	defer sess.Close()
@@ -243,9 +299,11 @@ func applyEntity(
 	// 2. Plan and evaluate circuit breakers before mutating any data.
 	summary, err := PlanEntity(ctx, a, entity, opts.RunStart)
 	if err != nil {
+		writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), fallbackCutoff, entityStart, 0, err)
 		return EntityRunResult{}, err
 	}
 	if err := CheckCircuitBreakers(defaults, summary); err != nil {
+		writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), summary.Cutoff, entityStart, summary.TotalHeld(), err)
 		return EntityRunResult{}, err
 	}
 
@@ -254,7 +312,9 @@ func applyEntity(
 
 	// 3. Batched delete loop: each batch commits in its own transaction.
 	for {
+		batchStart := time.Now().UTC()
 		if err := ctx.Err(); err != nil {
+			writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), summary.Cutoff, batchStart, summary.TotalHeld(), err)
 			return EntityRunResult{}, err
 		}
 
@@ -284,6 +344,7 @@ func applyEntity(
 			RunID:            opts.RunID,
 			BatchNo:          nextBatch,
 			PolicyHash:       opts.PolicyHash,
+			Actor:            opts.Actor,
 			RowsHeld:         summary.TotalHeld(),
 			WriteZeroAudit:   totalDeleted == 0,
 		}
@@ -295,9 +356,12 @@ func applyEntity(
 		case policy.ActionAnonymize:
 			res, err = sess.AnonymizeBatch(ctx, req)
 		default:
-			return EntityRunResult{}, fmt.Errorf("unsupported action %q", entity.Action)
+			err := fmt.Errorf("unsupported action %q", entity.Action)
+			writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), summary.Cutoff, batchStart, summary.TotalHeld(), err)
+			return EntityRunResult{}, err
 		}
 		if err != nil {
+			writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), summary.Cutoff, batchStart, summary.TotalHeld(), err)
 			return EntityRunResult{}, err
 		}
 

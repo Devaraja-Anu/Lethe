@@ -61,6 +61,7 @@ type BatchRequest struct {
 	RunID          uuid.UUID
 	BatchNo        int
 	PolicyHash     string
+	Actor          string
 	RowsHeld       int64
 	WriteZeroAudit bool
 }

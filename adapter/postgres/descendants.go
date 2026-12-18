@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/devaraja-anu/lethe/audit"
 	"github.com/devaraja-anu/lethe/internal/sqlsafe"
 	"github.com/devaraja-anu/lethe/policy"
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,7 @@ type descendantPath struct {
 	Schema string
 	Table  string
 	PK     string
+	Role   audit.TableRole
 	Steps  []joinStep
 }
 
@@ -91,14 +93,13 @@ func discoverDescendants(ctx context.Context, db dbQuerier, rootSchema string, e
 			ChildTable:  child.Table,
 			ChildCol:    child.ForeignKeyColumn,
 		}}
-		if childPK != "" {
-			out = append(out, descendantPath{
-				Schema: rootSchema,
-				Table:  child.Table,
-				PK:     childPK,
-				Steps:  steps,
-			})
-		}
+		out = append(out, descendantPath{
+			Schema: rootSchema,
+			Table:  child.Table,
+			PK:     childPK,
+			Role:   audit.RoleChild,
+			Steps:  steps,
+		})
 		queue = append(queue, queueItem{
 			oid:    childOID,
 			schema: rootSchema,
@@ -175,14 +176,13 @@ func discoverDescendants(ctx context.Context, db dbQuerier, rootSchema string, e
 				ChildTable:  e.table,
 				ChildCol:    e.refCols[0],
 			})
-			if childPK != "" {
-				out = append(out, descendantPath{
-					Schema: e.schema,
-					Table:  e.table,
-					PK:     childPK,
-					Steps:  newSteps,
-				})
-			}
+			out = append(out, descendantPath{
+				Schema: e.schema,
+				Table:  e.table,
+				PK:     childPK,
+				Role:   audit.RoleCascade,
+				Steps:  newSteps,
+			})
 			queue = append(queue, queueItem{
 				oid:    e.oid,
 				schema: e.schema,
@@ -227,6 +227,63 @@ func lookupSinglePK(ctx context.Context, db dbQuerier, tableOID uint32) (string,
 	return cols[0], nil
 }
 
+func buildStepJoins(steps []joinStep) (firstTable, firstChildCol, firstParentCol, joins string, err error) {
+	if len(steps) == 0 {
+		return "", "", "", "", fmt.Errorf("descendant path has no join steps")
+	}
+	first := steps[0]
+	firstTable, err = sqlsafe.QuoteQualified(first.ChildSchema, first.ChildTable)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	firstChildCol, err = sqlsafe.Quote(first.ChildCol)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	firstParentCol, err = sqlsafe.Quote(first.ParentCol)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	var b strings.Builder
+	for i := 1; i < len(steps); i++ {
+		st := steps[i]
+		safeStepTable, err := sqlsafe.QuoteQualified(st.ChildSchema, st.ChildTable)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		safeStepChildCol, err := sqlsafe.Quote(st.ChildCol)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		safeStepParentCol, err := sqlsafe.Quote(st.ParentCol)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		fmt.Fprintf(&b, " JOIN %s d%d ON d%d.%s = d%d.%s",
+			safeStepTable, i, i, safeStepChildCol, i-1, safeStepParentCol)
+	}
+	return firstTable, firstChildCol, firstParentCol, b.String(), nil
+}
+
+// countDescendantRows counts rows in a descendant table reachable from the given root IDs.
+// Must be called before deleting the parent or intermediate child rows in the batch transaction.
+func countDescendantRows(ctx context.Context, db dbQuerier, d descendantPath, typedRootIDs any) (int64, error) {
+	firstTable, firstChildCol, _, joins, err := buildStepJoins(d.Steps)
+	if err != nil {
+		return 0, err
+	}
+	countSQL := fmt.Sprintf(
+		"SELECT COUNT(*) FROM %s d0%s WHERE d0.%s = ANY($1)",
+		firstTable, joins, firstChildCol,
+	)
+	var count int64
+	if err := db.QueryRow(ctx, countSQL, typedRootIDs).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count descendant %s.%s: %w", d.Schema, d.Table, err)
+	}
+	return count, nil
+}
+
 // buildHoldExistsExpr builds a SQL boolean expression that evaluates to true if the root row
 // (referenced by rootAlias) OR any of its child / ON DELETE CASCADE descendant rows has an
 // active hold in lethe_holds matching (table_schema, table_name, record_id).
@@ -263,37 +320,9 @@ func buildHoldExistsExpr(
 		if len(d.Steps) == 0 || d.PK == "" {
 			continue
 		}
-		first := d.Steps[0]
-		safeFirstTable, err := sqlsafe.QuoteQualified(first.ChildSchema, first.ChildTable)
+		safeFirstTable, safeFirstChildCol, safeFirstParentCol, joins, err := buildStepJoins(d.Steps)
 		if err != nil {
 			return "", err
-		}
-		safeFirstChildCol, err := sqlsafe.Quote(first.ChildCol)
-		if err != nil {
-			return "", err
-		}
-		safeFirstParentCol, err := sqlsafe.Quote(first.ParentCol)
-		if err != nil {
-			return "", err
-		}
-
-		var joins strings.Builder
-		for i := 1; i < len(d.Steps); i++ {
-			st := d.Steps[i]
-			safeStepTable, err := sqlsafe.QuoteQualified(st.ChildSchema, st.ChildTable)
-			if err != nil {
-				return "", err
-			}
-			safeStepChildCol, err := sqlsafe.Quote(st.ChildCol)
-			if err != nil {
-				return "", err
-			}
-			safeStepParentCol, err := sqlsafe.Quote(st.ParentCol)
-			if err != nil {
-				return "", err
-			}
-			fmt.Fprintf(&joins, " JOIN %s d%d ON d%d.%s = d%d.%s",
-				safeStepTable, i, i, safeStepChildCol, i-1, safeStepParentCol)
 		}
 
 		lastAlias := fmt.Sprintf("d%d", len(d.Steps)-1)
@@ -312,7 +341,7 @@ func buildHoldExistsExpr(
 			  AND h.released_at IS NULL
 			  AND (h.until IS NULL OR h.until > %s)
 			WHERE d0.%s = %s.%s
-		)`, safeFirstTable, joins.String(), dSchemaParam, dTableParam, lastAlias, safeDescPK, runStartParam, safeFirstChildCol, rootAlias, safeFirstParentCol)
+		)`, safeFirstTable, joins, dSchemaParam, dTableParam, lastAlias, safeDescPK, runStartParam, safeFirstChildCol, rootAlias, safeFirstParentCol)
 		parts = append(parts, expr)
 	}
 
