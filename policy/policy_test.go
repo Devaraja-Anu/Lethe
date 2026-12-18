@@ -400,6 +400,38 @@ entities:
 		t.Errorf("expected line item for anonymized_marker, got:\n%s", errStr)
 	}
 	if !strings.Contains(errStr, "4. entity \"entity_two\" -> field \"anonymize\"") {
-		t.Errorf("expected line item for anonymize, got:\n%s", errStr)
+		t.Errorf("expected line item for anonymize, got:\n%s", err)
+	}
+}
+
+func TestSplitTableName(t *testing.T) {
+	t.Run("valid unqualified and schema-qualified", func(t *testing.T) {
+		yamlInput := `
+version: 1
+entities:
+  - name: events
+    table: analytics.events
+    primary_key: id
+    trigger: created_at
+    retention: 90d
+    action: delete
+    children:
+      - table: analytics.event_items
+        fk: event_id
+`
+		pol, err := policy.Load(strings.NewReader(yamlInput))
+		if err != nil {
+			t.Fatalf("expected valid schema-qualified policy, got: %v", err)
+		}
+		s, tbl, err := policy.SplitTableName(pol.Entities[0].Table)
+		if err != nil || s != "analytics" || tbl != "events" {
+			t.Fatalf("SplitTableName(%q) = (%q, %q, %v)", pol.Entities[0].Table, s, tbl, err)
+		}
+	})
+
+	for _, bad := range []string{"", ".users", "users.", "a.b.c", "analytics.users; DROP", "1bad.users"} {
+		if _, _, err := policy.SplitTableName(bad); err == nil {
+			t.Errorf("expected SplitTableName(%q) to fail", bad)
+		}
 	}
 }

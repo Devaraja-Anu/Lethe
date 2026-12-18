@@ -9,9 +9,13 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_version: ["15-alpine", "16-alpine", "17-alpine"]
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:${{ matrix.pg_version }}
         env:
           POSTGRES_DB: lethe_test
           POSTGRES_USER: lethe

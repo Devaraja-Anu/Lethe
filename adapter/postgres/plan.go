@@ -18,7 +18,11 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 	}
 	cutoff := ret.Cutoff(runStart)
 
-	safeTable, err := sqlsafe.Quote(entity.Table)
+	defSchema, err := currentSchema(ctx, a.pool)
+	if err != nil {
+		return adapter.EntitySummary{}, err
+	}
+	schema, table, safeTable, err := resolveTableRef(ctx, a.pool, entity.Table, defSchema)
 	if err != nil {
 		return adapter.EntitySummary{}, fmt.Errorf("invalid table name %q: %w", entity.Table, err)
 	}
@@ -50,17 +54,13 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 
 	candidateExpr := fmt.Sprintf("(%s IS NOT NULL AND %s AND %s < $1)", safeTrigger, markerNullExpr, safeTrigger)
 
-	schema, err := currentSchema(ctx, a.pool)
-	if err != nil {
-		return adapter.EntitySummary{}, err
-	}
-	descendants, err := discoverDescendants(ctx, a.pool, schema, entity)
+	descendants, err := discoverDescendants(ctx, a.pool, defSchema, entity)
 	if err != nil {
 		return adapter.EntitySummary{}, fmt.Errorf("discover descendants for %q: %w", entity.Name, err)
 	}
 
 	args := []any{cutoff, runStart}
-	holdExistsSQL, err := buildHoldExistsExpr(safeTable, schema, entity.Table, entity.PrimaryKey, descendants, "$2", &args)
+	holdExistsSQL, err := buildHoldExistsExpr("_root", schema, table, entity.PrimaryKey, descendants, "$2", &args)
 	if err != nil {
 		return adapter.EntitySummary{}, fmt.Errorf("build hold predicate for %q: %w", entity.Name, err)
 	}
@@ -76,14 +76,14 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 			COUNT(*) FILTER (WHERE is_candidate AND %s AND NOT has_row_hold) AS eligible
 		FROM (
 			SELECT
-				%s.*,
+				_root.*,
 				%s AS is_candidate,
 				CASE
 					WHEN %s THEN %s
 					ELSE FALSE
 				END AS has_row_hold
-			FROM %s
-		) %s;
+			FROM %s AS _root
+		) _root;
 	`,
 		safeTrigger,
 		markerNotNullExpr,
@@ -91,11 +91,10 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 		ruleHoldExpr,
 		notRuleHoldExpr,
 		notRuleHoldExpr,
-		safeTable,
 		candidateExpr,
 		candidateExpr,
 		holdExistsSQL,
-		safeTable, safeTable,
+		safeTable,
 	)
 
 	var es adapter.EntitySummary

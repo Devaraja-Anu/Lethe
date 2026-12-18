@@ -88,6 +88,7 @@ func TestIntegration_MigrationsLifecycle(t *testing.T) {
 
 	// Clean slate for testing
 	_, err := pool.Exec(ctx, `
+		DROP TABLE IF EXISTS lethe_audit_tables CASCADE;
 		DROP TABLE IF EXISTS lethe_audit CASCADE;
 		DROP TABLE IF EXISTS lethe_holds CASCADE;
 		DROP TABLE IF EXISTS lethe_schema_version CASCADE;
@@ -111,13 +112,13 @@ func TestIntegration_MigrationsLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrSchemaMismatch before migrations, got %v", err)
 	}
 
-	// 3. Run migrations: should apply 1 migration
+	// 3. Run migrations: should apply all ExpectedSchemaVersion migrations
 	applied, err := Run(ctx, pool)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if applied != 1 {
-		t.Fatalf("expected 1 migration applied, got %d", applied)
+	if applied != ExpectedSchemaVersion {
+		t.Fatalf("expected %d migrations applied, got %d", ExpectedSchemaVersion, applied)
 	}
 
 	// 4. CurrentVersion should now be ExpectedSchemaVersion

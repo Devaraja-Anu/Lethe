@@ -40,6 +40,8 @@ type RunOptions struct {
 	PolicyHash       string
 	Actor            string
 	Apply            bool
+	UpToCap          bool
+	BatchPause       time.Duration
 	StatementTimeout time.Duration
 }
 
@@ -141,7 +143,12 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 
 			var errPtr *string
 			var errStr string
-			if cbErr := CheckCircuitBreakers(pol.Defaults, summary); cbErr != nil {
+			plannedRows := summary.Eligible
+			if opts.UpToCap {
+				if capRows, hasCap := effectiveRowCap(pol.Defaults, summary); hasCap && plannedRows > capRows {
+					plannedRows = capRows
+				}
+			} else if cbErr := CheckCircuitBreakers(pol.Defaults, summary); cbErr != nil {
 				errStr = cbErr.Error()
 				errPtr = &errStr
 				breakerErrs = append(breakerErrs, cbErr)
@@ -153,7 +160,7 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 				BatchNo:      batchNo,
 				Entity:       entity.Name,
 				Action:       string(entity.Action),
-				RowsAffected: int(summary.Eligible),
+				RowsAffected: int(plannedRows),
 				RowsHeld:     int(summary.TotalHeld()),
 				Cutoff:       summary.Cutoff,
 				PolicyHash:   opts.PolicyHash,
@@ -172,12 +179,12 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 				TableName:    entity.Table,
 				Action:       entity.Action,
 				Cutoff:       summary.Cutoff,
-				RowsAffected: summary.Eligible,
+				RowsAffected: plannedRows,
 				RowsHeld:     summary.TotalHeld(),
 				BatchNo:      batchNo,
 				Error:        errStr,
 			})
-			result.TotalAffected += summary.Eligible
+			result.TotalAffected += plannedRows
 			result.TotalHeld += summary.TotalHeld()
 			result.BatchesWritten = batchNo
 			continue
@@ -198,6 +205,23 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 	}
 
 	return result, nil
+}
+
+func effectiveRowCap(defaults policy.Defaults, summary EntitySummary) (int64, bool) {
+	var capRows int64
+	hasCap := false
+	if defaults.MaxRowsPerRun > 0 {
+		capRows = int64(defaults.MaxRowsPerRun)
+		hasCap = true
+	}
+	if defaults.MaxPercentOfTable > 0 && summary.TotalRows > 0 {
+		pctCap := (int64(defaults.MaxPercentOfTable) * summary.TotalRows) / 100
+		if !hasCap || pctCap < capRows {
+			capRows = pctCap
+			hasCap = true
+		}
+	}
+	return capRows, hasCap
 }
 
 // CheckCircuitBreakers verifies that planned eligible rows do not exceed configured safety caps.
@@ -302,11 +326,14 @@ func applyEntity(
 		writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), fallbackCutoff, entityStart, 0, err)
 		return EntityRunResult{}, err
 	}
-	if err := CheckCircuitBreakers(defaults, summary); err != nil {
-		writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), summary.Cutoff, entityStart, summary.TotalHeld(), err)
-		return EntityRunResult{}, err
+	if !opts.UpToCap {
+		if err := CheckCircuitBreakers(defaults, summary); err != nil {
+			writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), summary.Cutoff, entityStart, summary.TotalHeld(), err)
+			return EntityRunResult{}, err
+		}
 	}
 
+	capRows, hasCap := effectiveRowCap(defaults, summary)
 	batchSize := resolveBatchSize(defaults, entity)
 	var totalDeleted int64
 
@@ -318,10 +345,10 @@ func applyEntity(
 			return EntityRunResult{}, err
 		}
 
-		// Defense-in-depth check against max_rows_per_run during the loop.
+		// Defense-in-depth check against configured row/percent caps during the loop.
 		remainingCap := 0
-		if defaults.MaxRowsPerRun > 0 {
-			rem := int64(defaults.MaxRowsPerRun) - totalDeleted
+		if hasCap {
+			rem := capRows - totalDeleted
 			if rem <= 0 {
 				break
 			}
@@ -372,6 +399,19 @@ func applyEntity(
 
 		if res.RowsAffected < limit {
 			break
+		}
+		if hasCap && totalDeleted >= capRows {
+			break
+		}
+		if opts.BatchPause > 0 {
+			timer := time.NewTimer(opts.BatchPause)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				writeFailureAudit(a, opts, batchNo, entity.Name, string(entity.Action), summary.Cutoff, time.Now().UTC(), summary.TotalHeld(), ctx.Err())
+				return EntityRunResult{}, ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 

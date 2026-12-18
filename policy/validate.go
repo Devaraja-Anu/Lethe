@@ -107,7 +107,7 @@ func validateEntity(e *EntityPolicy, seenNames map[string]bool, errs *Validation
 	}
 
 	// Table Name
-	if err := sqlsafe.Validate(e.Table); err != nil {
+	if _, _, err := SplitTableName(e.Table); err != nil {
 		*errs = append(*errs, ValidationError{
 			Entity:  e.Name,
 			Field:   "table",
@@ -184,7 +184,7 @@ func validateEntity(e *EntityPolicy, seenNames map[string]bool, errs *Validation
 		}
 		// Validate children
 		for i, child := range e.Children {
-			if err := sqlsafe.Validate(child.Table); err != nil {
+			if _, _, err := SplitTableName(child.Table); err != nil {
 				*errs = append(*errs, ValidationError{
 					Entity:  e.Name,
 					Field:   fmt.Sprintf("children[%d].table", i),
@@ -276,5 +276,31 @@ func validateEntity(e *EntityPolicy, seenNames map[string]bool, errs *Validation
 			Field:   "action",
 			Message: fmt.Sprintf("unknown action %q; must be 'delete' or 'anonymize'", e.Action),
 		})
+	}
+}
+
+// SplitTableName parses an unqualified ("users") or schema-qualified ("analytics.users")
+// table reference and validates each identifier segment via sqlsafe.
+func SplitTableName(raw string) (schema, table string, err error) {
+	if raw == "" {
+		return "", "", fmt.Errorf("identifier is empty")
+	}
+	parts := strings.Split(raw, ".")
+	switch len(parts) {
+	case 1:
+		if err := sqlsafe.Validate(parts[0]); err != nil {
+			return "", "", err
+		}
+		return "", parts[0], nil
+	case 2:
+		if err := sqlsafe.Validate(parts[0]); err != nil {
+			return "", "", fmt.Errorf("schema %q: %w", parts[0], err)
+		}
+		if err := sqlsafe.Validate(parts[1]); err != nil {
+			return "", "", fmt.Errorf("table %q: %w", parts[1], err)
+		}
+		return parts[0], parts[1], nil
+	default:
+		return "", "", fmt.Errorf("table must be <table> or <schema>.<table>")
 	}
 }

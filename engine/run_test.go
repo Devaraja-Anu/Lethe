@@ -489,3 +489,137 @@ func TestRun_FailureAudit_FakeAdapter(t *testing.T) {
 		}
 	})
 }
+
+func TestRun_UpToCap_FakeAdapter(t *testing.T) {
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         2,
+			MaxRowsPerRun:     3,
+			MaxPercentOfTable: 50,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "users",
+				Table:      "users",
+				PrimaryKey: "id",
+				Trigger:    "last_activity_at",
+				Retention:  "3y",
+				Action:     policy.ActionDelete,
+			},
+		},
+	}
+
+	t.Run("dry-run caps planned rows without error", func(t *testing.T) {
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				// 10 total, 50% = 5, max_rows_per_run = 3 -> effective cap = 3
+				"users": {EntityName: "users", TableName: "users", TotalRows: 10, Eligible: 8, HeldByRow: 1},
+			},
+		}
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID:   uuid.New(),
+			UpToCap: true,
+		})
+		if err != nil {
+			t.Fatalf("dry-run UpToCap failed: %v", err)
+		}
+		if res.TotalAffected != 3 || fa.audits[0].RowsAffected != 3 || fa.audits[0].Error != nil {
+			t.Fatalf("expected capped planned rows=3 with nil error, got res=%+v audit=%+v", res, fa.audits[0])
+		}
+	})
+
+	t.Run("apply stops at min(max_rows_per_run, max_percent_of_table)", func(t *testing.T) {
+		sess := &fakeSession{batchCounts: []int{2, 1, 2}}
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				// 4 total, 50% = 2 (< max_rows_per_run=3) -> effective cap = 2
+				"users": {EntityName: "users", TableName: "users", TotalRows: 4, Eligible: 4},
+			},
+			session: sess,
+		}
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID:   uuid.New(),
+			Apply:   true,
+			UpToCap: true,
+		})
+		if err != nil {
+			t.Fatalf("apply UpToCap failed: %v", err)
+		}
+		if res.TotalAffected != 2 || len(sess.requests) != 1 || sess.requests[0].Limit != 2 {
+			t.Fatalf("expected 1 batch of 2 rows, got res=%+v reqs=%+v", res, sess.requests)
+		}
+	})
+}
+
+func TestRun_BatchPause_FakeAdapter(t *testing.T) {
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         2,
+			MaxRowsPerRun:     100,
+			MaxPercentOfTable: 100,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "users",
+				Table:      "users",
+				PrimaryKey: "id",
+				Trigger:    "last_activity_at",
+				Retention:  "3y",
+				Action:     policy.ActionDelete,
+			},
+		},
+	}
+
+	t.Run("pauses between batches", func(t *testing.T) {
+		sess := &fakeSession{batchCounts: []int{2, 2, 1}}
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				"users": {EntityName: "users", TableName: "users", TotalRows: 10, Eligible: 5},
+			},
+			session: sess,
+		}
+		start := time.Now()
+		res, err := engine.Run(context.Background(), fa, pol, engine.RunOptions{
+			RunID:      uuid.New(),
+			Apply:      true,
+			BatchPause: 25 * time.Millisecond,
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("BatchPause run failed: %v", err)
+		}
+		if res.TotalAffected != 5 {
+			t.Fatalf("TotalAffected = %d, want 5", res.TotalAffected)
+		}
+		// 3 batches -> 2 pauses of 25ms = >= 45ms.
+		if elapsed < 40*time.Millisecond {
+			t.Fatalf("expected elapsed >= 40ms for 2 pauses, got %v", elapsed)
+		}
+	})
+
+	t.Run("context cancellation interrupts batch pause", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		sess := &fakeSession{batchCounts: []int{2, 2, 1}}
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				"users": {EntityName: "users", TableName: "users", TotalRows: 10, Eligible: 5},
+			},
+			session: sess,
+		}
+		_, err := engine.Run(ctx, fa, pol, engine.RunOptions{
+			RunID:      uuid.New(),
+			Apply:      true,
+			BatchPause: 5 * time.Second,
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if len(fa.audits) != 1 || fa.audits[0].Error == nil {
+			t.Fatalf("expected 1 abort audit on cancelled pause, got %+v", fa.audits)
+		}
+	})
+}

@@ -43,14 +43,41 @@ func currentSchema(ctx context.Context, db dbQuerier) (string, error) {
 	return schema, nil
 }
 
+func resolveTableRef(ctx context.Context, db dbQuerier, rawTable, defaultSchema string) (schema, table, safeQualified string, err error) {
+	s, t, err := policy.SplitTableName(rawTable)
+	if err != nil {
+		return "", "", "", err
+	}
+	if s == "" {
+		if defaultSchema != "" {
+			s = defaultSchema
+		} else {
+			s, err = currentSchema(ctx, db)
+			if err != nil {
+				return "", "", "", err
+			}
+		}
+	}
+	safeQualified, err = sqlsafe.QuoteQualified(s, t)
+	if err != nil {
+		return "", "", "", err
+	}
+	return s, t, safeQualified, nil
+}
+
 // discoverDescendants finds all child tables (from entity.Children) and transitive
 // ON DELETE CASCADE descendant tables for hold-checking during plan and batch selection.
-func discoverDescendants(ctx context.Context, db dbQuerier, rootSchema string, entity policy.EntityPolicy) ([]descendantPath, error) {
+func discoverDescendants(ctx context.Context, db dbQuerier, defaultSchema string, entity policy.EntityPolicy) ([]descendantPath, error) {
 	if entity.Action != policy.ActionDelete {
 		return nil, nil
 	}
 
-	rootOID, exists, err := lookupTableOID(ctx, db, rootSchema, entity.Table)
+	rootSchema, rootTable, _, err := resolveTableRef(ctx, db, entity.Table, defaultSchema)
+	if err != nil {
+		return nil, err
+	}
+
+	rootOID, exists, err := lookupTableOID(ctx, db, rootSchema, rootTable)
 	if err != nil || !exists {
 		return nil, err
 	}
@@ -67,7 +94,7 @@ func discoverDescendants(ctx context.Context, db dbQuerier, rootSchema string, e
 	queue := []queueItem{{
 		oid:    rootOID,
 		schema: rootSchema,
-		table:  entity.Table,
+		table:  rootTable,
 		pk:     entity.PrimaryKey,
 	}}
 
@@ -75,7 +102,11 @@ func discoverDescendants(ctx context.Context, db dbQuerier, rootSchema string, e
 
 	// Seed explicit entity.Children from the root entity first.
 	for _, child := range entity.Children {
-		childOID, childExists, err := lookupTableOID(ctx, db, rootSchema, child.Table)
+		childSchema, childTable, _, err := resolveTableRef(ctx, db, child.Table, defaultSchema)
+		if err != nil {
+			return nil, err
+		}
+		childOID, childExists, err := lookupTableOID(ctx, db, childSchema, childTable)
 		if err != nil {
 			return nil, err
 		}
@@ -89,21 +120,21 @@ func discoverDescendants(ctx context.Context, db dbQuerier, rootSchema string, e
 		}
 		steps := []joinStep{{
 			ParentCol:   entity.PrimaryKey,
-			ChildSchema: rootSchema,
-			ChildTable:  child.Table,
+			ChildSchema: childSchema,
+			ChildTable:  childTable,
 			ChildCol:    child.ForeignKeyColumn,
 		}}
 		out = append(out, descendantPath{
-			Schema: rootSchema,
-			Table:  child.Table,
+			Schema: childSchema,
+			Table:  childTable,
 			PK:     childPK,
 			Role:   audit.RoleChild,
 			Steps:  steps,
 		})
 		queue = append(queue, queueItem{
 			oid:    childOID,
-			schema: rootSchema,
-			table:  child.Table,
+			schema: childSchema,
+			table:  childTable,
 			pk:     childPK,
 			steps:  steps,
 		})

@@ -28,21 +28,25 @@ type inboundFK struct {
 func (a *Adapter) PreflightEntity(ctx context.Context, entity policy.EntityPolicy) ([]adapter.Issue, error) {
 	var issues []adapter.Issue
 
-	schema, err := currentSchema(ctx, a.pool)
+	defSchema, err := currentSchema(ctx, a.pool)
 	if err != nil {
 		return nil, err
 	}
-
-	tableOID, exists, err := lookupTableOID(ctx, a.pool, schema, entity.Table)
+	schema, table, _, err := resolveTableRef(ctx, a.pool, entity.Table, defSchema)
 	if err != nil {
-		return nil, fmt.Errorf("lookup table %q: %w", entity.Table, err)
+		return nil, fmt.Errorf("invalid table %q: %w", entity.Table, err)
+	}
+
+	tableOID, exists, err := lookupTableOID(ctx, a.pool, schema, table)
+	if err != nil {
+		return nil, fmt.Errorf("lookup table %s.%s: %w", schema, table, err)
 	}
 	if !exists {
 		issues = append(issues, adapter.Issue{
 			Entity:  entity.Name,
 			Table:   entity.Table,
 			Kind:    adapter.IssueMissingTable,
-			Message: "table does not exist in current schema",
+			Message: fmt.Sprintf("table does not exist in schema %q", schema),
 		})
 		return issues, nil
 	}
@@ -92,16 +96,20 @@ func (a *Adapter) PreflightEntity(ctx context.Context, entity policy.EntityPolic
 	case policy.ActionDelete:
 		// 3a. Verify declared children exist and have their FK column.
 		for _, child := range entity.Children {
-			childOID, childExists, err := lookupTableOID(ctx, a.pool, schema, child.Table)
+			childSchema, childTable, _, err := resolveTableRef(ctx, a.pool, child.Table, defSchema)
 			if err != nil {
-				return nil, fmt.Errorf("lookup child table %q: %w", child.Table, err)
+				return nil, fmt.Errorf("invalid child table %q: %w", child.Table, err)
+			}
+			childOID, childExists, err := lookupTableOID(ctx, a.pool, childSchema, childTable)
+			if err != nil {
+				return nil, fmt.Errorf("lookup child table %s.%s: %w", childSchema, childTable, err)
 			}
 			if !childExists {
 				issues = append(issues, adapter.Issue{
 					Entity:  entity.Name,
 					Table:   child.Table,
 					Kind:    adapter.IssueMissingTable,
-					Message: "declared child table does not exist in current schema",
+					Message: fmt.Sprintf("declared child table does not exist in schema %q", childSchema),
 				})
 				continue
 			}
@@ -121,7 +129,7 @@ func (a *Adapter) PreflightEntity(ctx context.Context, entity policy.EntityPolic
 		}
 
 		// 3b. Inspect pg_constraint for uncovered inbound foreign keys (including transitive cascades).
-		fkIssues, err := checkInboundForeignKeys(ctx, a.pool, schema, tableOID, entity)
+		fkIssues, err := checkInboundForeignKeys(ctx, a.pool, defSchema, schema, table, tableOID, entity)
 		if err != nil {
 			return nil, fmt.Errorf("check foreign keys for %q: %w", entity.Table, err)
 		}
@@ -265,10 +273,14 @@ func checkTimestampColumn(entityName, tableName, colName string, cols map[string
 	return nil
 }
 
-func checkInboundForeignKeys(ctx context.Context, pool *pgxpool.Pool, rootSchema string, rootOID uint32, entity policy.EntityPolicy) ([]adapter.Issue, error) {
+func checkInboundForeignKeys(ctx context.Context, pool *pgxpool.Pool, defaultSchema, rootSchema, rootTable string, rootOID uint32, entity policy.EntityPolicy) ([]adapter.Issue, error) {
 	coveredChildren := make(map[string]bool, len(entity.Children))
 	for _, child := range entity.Children {
-		coveredChildren[rootSchema+"."+child.Table+"."+child.ForeignKeyColumn] = true
+		childSchema, childTable, _, err := resolveTableRef(ctx, pool, child.Table, defaultSchema)
+		if err != nil {
+			return nil, err
+		}
+		coveredChildren[childSchema+"."+childTable+"."+child.ForeignKeyColumn] = true
 	}
 
 	type queueNode struct {
@@ -282,7 +294,7 @@ func checkInboundForeignKeys(ctx context.Context, pool *pgxpool.Pool, rootSchema
 	queue := []queueNode{{
 		oid:    rootOID,
 		schema: rootSchema,
-		table:  entity.Table,
+		table:  rootTable,
 		isRoot: true,
 	}}
 

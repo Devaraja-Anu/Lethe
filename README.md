@@ -88,7 +88,7 @@ Connection strings are passed via `--db` or `DATABASE_URL` (never stored in `pol
 | `lethe migrate [--db <url>] [--print]` | Apply embedded migrations (`lethe_holds`, `lethe_audit`) or print SQL |
 | `lethe validate -p policy.yaml [--db <url>]` | Validate YAML schema and run PostgreSQL catalog/FK preflight |
 | `lethe plan -p policy.yaml [--db <url>]` | Print read-only counts (`eligible`, `held`, `null trigger`, `anonymized`) |
-| `lethe run -p policy.yaml [--db <url>] [--apply]` | Execute retention policy (dry-run by default; `--apply` mutates) |
+| `lethe run -p policy.yaml [--db <url>] [--apply] [--up-to-cap] [--batch-pause 100ms] [--actor <name>]` | Execute retention policy (dry-run by default; `--apply` mutates) |
 | `lethe hold add --entity <e> --id <pk> --reason <r> [--basis <b>] [--until <YYYY-MM-DD\|RFC3339>]` | Place a legal hold on a record |
 | `lethe hold list [--entity <e>] [--all]` | List active holds (or `--all` for expired/released) |
 | `lethe hold release --id <hold_id>` | Release an active hold (`released_at = now()`) |
@@ -112,6 +112,72 @@ res, err := engine.Run(ctx, pg, pol, engine.RunOptions{
 	Apply:      false, // dry-run by default
 })
 ```
+
+---
+
+## Required Indexes & Scale Tuning
+
+For large tables (millions of rows), create these indexes using `CREATE INDEX CONCURRENTLY` to avoid sequential scans and long locks:
+
+1. **Root entity trigger index:**
+   ```sql
+   -- For delete entities:
+   CREATE INDEX CONCURRENTLY idx_users_last_activity_at ON users (last_activity_at);
+
+   -- For anonymize entities (partial index excludes already-anonymized rows):
+   CREATE INDEX CONCURRENTLY idx_tickets_closed_at_unredacted
+     ON support_tickets (closed_at)
+     WHERE anonymized_at IS NULL;
+   ```
+2. **Child & cascade foreign key indexes:**
+   ```sql
+   -- Every child table in `children` and every `ON DELETE CASCADE` descendant
+   -- must have an index on its referencing foreign key column:
+   CREATE INDEX CONCURRENTLY idx_user_sessions_user_id ON user_sessions (user_id);
+   ```
+   Without an index on the child FK column, `DELETE FROM child WHERE fk = ANY($1)`, `ON DELETE CASCADE`, and descendant hold checks will sequentially scan the child table on every batch.
+3. **Legal holds index (managed by Lethe migrations):**
+   `lethe_holds` includes the partial index `idx_lethe_holds_active_table` on `(table_schema, table_name, record_id) WHERE released_at IS NULL`.
+4. **Throttling & backlog draining:**
+   - Use `--batch-pause 100ms` (or `RunOptions.BatchPause`) to add a pause between committed batches and limit WAL generation / replica lag.
+   - Use `--up-to-cap` to process up to `max_rows_per_run` / `max_percent_of_table` per run when working down an initial backlog.
+
+---
+
+## Minimum-Privilege Database Role
+
+Run `lethe migrate` with a schema-owner/migration role during deployment, and run `lethe plan`, `lethe run`, and `lethe hold` with a dedicated least-privilege role (`lethe_runner`):
+
+```sql
+CREATE ROLE lethe_runner WITH LOGIN PASSWORD '...';
+
+-- Schema access
+GRANT USAGE ON SCHEMA public TO lethe_runner;
+
+-- Lethe metadata & append-only audit tables (no UPDATE/DELETE/TRUNCATE on audit)
+GRANT SELECT ON lethe_schema_version TO lethe_runner;
+GRANT SELECT, INSERT ON lethe_audit, lethe_audit_tables TO lethe_runner;
+GRANT USAGE, SELECT ON SEQUENCE lethe_audit_id_seq, lethe_audit_tables_id_seq TO lethe_runner;
+
+-- Legal holds (add + release only; no DELETE)
+GRANT SELECT, INSERT, UPDATE ON lethe_holds TO lethe_runner;
+GRANT USAGE, SELECT ON SEQUENCE lethe_holds_id_seq TO lethe_runner;
+
+-- Target tables (grant only what each entity's action requires)
+GRANT SELECT, DELETE ON users, user_sessions TO lethe_runner;
+GRANT SELECT, UPDATE (email, phone, name, anonymized_at) ON support_tickets TO lethe_runner;
+```
+
+> [!NOTE]
+> Even if a higher-privileged role is used, Migration `004` installs `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers on `lethe_audit` and `lethe_audit_tables` so audit rows remain append-only.
+
+---
+
+## Supported PostgreSQL Versions
+
+- **Locally verified:** PostgreSQL 16 (`postgres:16-alpine`).
+- **CI matrix:** PostgreSQL 15, 16, and 17 (`15-alpine`, `16-alpine`, `17-alpine`).
+- **Minimum required features:** `FOR UPDATE SKIP LOCKED`, `pg_try_advisory_lock`, `COUNT(*) FILTER`, `pg_constraint` catalog inspection, and metadata-only `ALTER TABLE ... ADD COLUMN` (PostgreSQL 12+ compatible; 15–17 tested).
 
 ---
 

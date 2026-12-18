@@ -16,12 +16,12 @@ Must have: provable behavior (Batch 2 — Done, unit and live PG integration tes
 - [x] Record failed and aborted runs, not only successful batches (`writeFailureAudit` in `engine/run.go`).
 - [x] Log who placed or released a hold and who ran `--apply`, and protect the audit table from edits (`created_by`/`released_by`/`actor`, `--actor`/`LETHE_ACTOR`, and append-only triggers in Migration 004).
 
-Must have: fit for real databases
+Must have: fit for real databases (Batch 3 — Done, unit and live PG integration tested)
 
-Schema-qualified tables, since it only looks in current_schema() today.
-A way to work through a large backlog. Currently, exceeding max_rows_per_run aborts every run, so offer an explicit "process up to the cap" mode.
-Proof it performs at scale: test on millions of rows, document the required indexes and add a pause between batches to limit database load and replica lag.
-A documented minimum-privilege database role and a tested list of supported Postgres versions.
+- [x] Schema-qualified tables (`policy.SplitTableName`, `resolveTableRef`, `lethe_alt` integration test).
+- [x] Explicit `--up-to-cap` mode (`RunOptions.UpToCap`, `effectiveRowCap`, multi-run backlog drain).
+- [x] Proof it performs at scale: `TestHardening_MillionRows` (490k/1M rows deleted in 9.77s), required indexes documented in `README.md`, and `--batch-pause` / `RunOptions.BatchPause`.
+- [x] Documented minimum-privilege database role (`lethe_runner` grants in `README.md`) and supported Postgres versions (PG 15–17 CI matrix, PG 16 locally verified).
 
 Must have: release basics
 

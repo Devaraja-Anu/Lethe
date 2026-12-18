@@ -1,8 +1,7 @@
 -- Test Fixtures for Lethe Verification & Integration Tests
 
--- Clean slate for fixtures
+-- Clean slate for fixtures (lethe_audit is append-only; test runs isolate by run_id)
 TRUNCATE TABLE lethe_holds RESTART IDENTITY CASCADE;
-TRUNCATE TABLE lethe_audit RESTART IDENTITY CASCADE;
 TRUNCATE TABLE user_orders RESTART IDENTITY CASCADE;
 TRUNCATE TABLE user_sessions RESTART IDENTITY CASCADE;
 TRUNCATE TABLE users RESTART IDENTITY CASCADE;
@@ -52,12 +51,12 @@ VALUES
 SELECT setval('users_id_seq', 20, true);
 
 -- Legal holds matching users 6, 7, 8, 9
-INSERT INTO lethe_holds (id, entity, record_id, reason, basis, until, created_at, released_at)
+INSERT INTO lethe_holds (id, entity, table_schema, table_name, record_id, reason, basis, until, created_at, released_at)
 VALUES
-  (1, 'users', '6', 'Tax Audit 2024', 'Income Tax Act', NULL, now() - INTERVAL '1 year', NULL),                           -- Active indefinite
-  (2, 'users', '7', 'Active Dispute #402', 'Litigation', now() + INTERVAL '1 year', now() - INTERVAL '6 months', NULL),     -- Active future
-  (3, 'users', '8', 'Expired Investigation', 'PMLA', now() - INTERVAL '1 month', now() - INTERVAL '2 years', NULL),        -- Expired hold (should NOT protect)
-  (4, 'users', '9', 'Settled Dispute', 'Court Order', NULL, now() - INTERVAL '1 year', now() - INTERVAL '1 day');           -- Released hold (should NOT protect)
+  (1, 'users', 'public', 'users', '6', 'Tax Audit 2024', 'Income Tax Act', NULL, now() - INTERVAL '1 year', NULL),                           -- Active indefinite
+  (2, 'users', 'public', 'users', '7', 'Active Dispute #402', 'Litigation', now() + INTERVAL '1 year', now() - INTERVAL '6 months', NULL),     -- Active future
+  (3, 'users', 'public', 'users', '8', 'Expired Investigation', 'PMLA', now() - INTERVAL '1 month', now() - INTERVAL '2 years', NULL),        -- Expired hold (should NOT protect)
+  (4, 'users', 'public', 'users', '9', 'Settled Dispute', 'Court Order', NULL, now() - INTERVAL '1 year', now() - INTERVAL '1 day');           -- Released hold (should NOT protect)
 
 SELECT setval('lethe_holds_id_seq', 10, true);
 

@@ -68,19 +68,27 @@ func (a *Adapter) ResolveHolds(ctx context.Context, entities []policy.EntityPoli
 		return nil
 	}
 
-	schema, err := currentSchema(ctx, a.pool)
+	defSchema, err := currentSchema(ctx, a.pool)
 	if err != nil {
 		return err
 	}
 
-	entityTables := make(map[string]string, len(entities))
+	type resolvedTarget struct {
+		schema string
+		table  string
+	}
+	entityTables := make(map[string]resolvedTarget, len(entities))
 	for _, e := range entities {
-		entityTables[e.Name] = e.Table
+		s, t, _, err := resolveTableRef(ctx, a.pool, e.Table, defSchema)
+		if err != nil {
+			return fmt.Errorf("resolve table for entity %q: %w", e.Name, err)
+		}
+		entityTables[e.Name] = resolvedTarget{schema: s, table: t}
 	}
 
 	for _, u := range pending {
-		tableName, ok := entityTables[u.entity]
-		if !ok || tableName == "" {
+		target, ok := entityTables[u.entity]
+		if !ok || target.table == "" {
 			return fmt.Errorf("active hold #%d has unresolvable entity %q: cannot resolve physical table from policy", u.id, u.entity)
 		}
 		if _, err := a.pool.Exec(ctx, `
@@ -88,7 +96,7 @@ func (a *Adapter) ResolveHolds(ctx context.Context, entities []policy.EntityPoli
 			SET table_schema = $1, table_name = $2
 			WHERE id = $3
 			  AND (table_schema IS NULL OR table_name IS NULL)
-		`, schema, tableName, u.id); err != nil {
+		`, target.schema, target.table, u.id); err != nil {
 			return fmt.Errorf("backfill active hold #%d: %w", u.id, err)
 		}
 	}
@@ -173,17 +181,13 @@ func selectBatchIDs(
 	ctx context.Context,
 	tx pgx.Tx,
 	req adapter.BatchRequest,
-	safeTable, safePK, safeTrigger, safeMarker string,
-) ([]any, string, []descendantPath, error) {
+	defSchema, rootSchema, rootTable, safeTable, safePK, safeTrigger, safeMarker string,
+) ([]any, []descendantPath, error) {
 	entity := req.Entity
 
-	schema, err := currentSchema(ctx, tx)
+	descendants, err := discoverDescendants(ctx, tx, defSchema, entity)
 	if err != nil {
-		return nil, "", nil, err
-	}
-	descendants, err := discoverDescendants(ctx, tx, schema, entity)
-	if err != nil {
-		return nil, "", nil, fmt.Errorf("discover descendants for %q: %w", entity.Name, err)
+		return nil, nil, fmt.Errorf("discover descendants for %q: %w", entity.Name, err)
 	}
 
 	holdPredicate := ""
@@ -197,9 +201,9 @@ func selectBatchIDs(
 	}
 
 	args := []any{req.Cutoff, req.RunStart, req.Limit}
-	holdExistsSQL, err := buildHoldExistsExpr(safeTable, schema, entity.Table, entity.PrimaryKey, descendants, "$2", &args)
+	holdExistsSQL, err := buildHoldExistsExpr(safeTable, rootSchema, rootTable, entity.PrimaryKey, descendants, "$2", &args)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("build hold predicate for %q: %w", entity.Name, err)
+		return nil, nil, fmt.Errorf("build hold predicate for %q: %w", entity.Name, err)
 	}
 
 	selectSQL := fmt.Sprintf(`
@@ -216,7 +220,7 @@ func selectBatchIDs(
 
 	rows, err := tx.Query(ctx, selectSQL, args...)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("select batch %d candidates: %w", req.BatchNo, err)
+		return nil, nil, fmt.Errorf("select batch %d candidates: %w", req.BatchNo, err)
 	}
 
 	var rawIDs []any
@@ -224,16 +228,16 @@ func selectBatchIDs(
 		var id any
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return nil, "", nil, fmt.Errorf("scan batch %d id: %w", req.BatchNo, err)
+			return nil, nil, fmt.Errorf("scan batch %d id: %w", req.BatchNo, err)
 		}
 		rawIDs = append(rawIDs, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, "", nil, fmt.Errorf("iterate batch %d rows: %w", req.BatchNo, err)
+		return nil, nil, fmt.Errorf("iterate batch %d rows: %w", req.BatchNo, err)
 	}
 	rows.Close()
-	return rawIDs, schema, descendants, nil
+	return rawIDs, descendants, nil
 }
 
 func commitBatchAudit(ctx context.Context, tx pgx.Tx, req adapter.BatchRequest, batchStart time.Time, affected int, tableCounts []audit.TableCount) error {
@@ -265,10 +269,6 @@ func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchReques
 	batchStart := time.Now().UTC()
 	entity := req.Entity
 
-	safeTable, err := sqlsafe.Quote(entity.Table)
-	if err != nil {
-		return adapter.BatchResult{}, fmt.Errorf("invalid table %q: %w", entity.Table, err)
-	}
 	safePK, err := sqlsafe.Quote(entity.PrimaryKey)
 	if err != nil {
 		return adapter.BatchResult{}, fmt.Errorf("invalid primary_key %q: %w", entity.PrimaryKey, err)
@@ -284,7 +284,16 @@ func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchReques
 	}
 	defer tx.Rollback(context.Background())
 
-	rawIDs, schema, descendants, err := selectBatchIDs(ctx, tx, req, safeTable, safePK, safeTrigger, "")
+	defSchema, err := currentSchema(ctx, tx)
+	if err != nil {
+		return adapter.BatchResult{}, err
+	}
+	schema, table, safeTable, err := resolveTableRef(ctx, tx, entity.Table, defSchema)
+	if err != nil {
+		return adapter.BatchResult{}, fmt.Errorf("invalid table %q: %w", entity.Table, err)
+	}
+
+	rawIDs, descendants, err := selectBatchIDs(ctx, tx, req, defSchema, schema, table, safeTable, safePK, safeTrigger, "")
 	if err != nil {
 		return adapter.BatchResult{}, err
 	}
@@ -321,7 +330,7 @@ func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchReques
 	var childCounts []audit.TableCount
 	// Delete children first in the same transaction.
 	for _, child := range entity.Children {
-		safeChildTable, err := sqlsafe.Quote(child.Table)
+		childSchema, childTable, safeChildTable, err := resolveTableRef(ctx, tx, child.Table, defSchema)
 		if err != nil {
 			return adapter.BatchResult{}, fmt.Errorf("invalid child table %q: %w", child.Table, err)
 		}
@@ -335,8 +344,8 @@ func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchReques
 			return adapter.BatchResult{}, fmt.Errorf("delete child %q batch %d: %w", child.Table, req.BatchNo, err)
 		}
 		childCounts = append(childCounts, audit.TableCount{
-			TableSchema:  schema,
-			TableName:    child.Table,
+			TableSchema:  childSchema,
+			TableName:    childTable,
 			Role:         audit.RoleChild,
 			RowsAffected: childTag.RowsAffected(),
 		})
@@ -353,7 +362,7 @@ func (s *entitySession) DeleteBatch(ctx context.Context, req adapter.BatchReques
 	tableCounts := make([]audit.TableCount, 0, 1+len(childCounts)+len(cascadeCounts))
 	tableCounts = append(tableCounts, audit.TableCount{
 		TableSchema:  schema,
-		TableName:    entity.Table,
+		TableName:    table,
 		Role:         audit.RoleRoot,
 		RowsAffected: int64(deleted),
 	})
@@ -378,10 +387,6 @@ func (s *entitySession) AnonymizeBatch(ctx context.Context, req adapter.BatchReq
 		return adapter.BatchResult{}, fmt.Errorf("anonymize map is required for entity %q", entity.Name)
 	}
 
-	safeTable, err := sqlsafe.Quote(entity.Table)
-	if err != nil {
-		return adapter.BatchResult{}, fmt.Errorf("invalid table %q: %w", entity.Table, err)
-	}
 	safePK, err := sqlsafe.Quote(entity.PrimaryKey)
 	if err != nil {
 		return adapter.BatchResult{}, fmt.Errorf("invalid primary_key %q: %w", entity.PrimaryKey, err)
@@ -401,7 +406,16 @@ func (s *entitySession) AnonymizeBatch(ctx context.Context, req adapter.BatchReq
 	}
 	defer tx.Rollback(context.Background())
 
-	rawIDs, schema, _, err := selectBatchIDs(ctx, tx, req, safeTable, safePK, safeTrigger, safeMarker)
+	defSchema, err := currentSchema(ctx, tx)
+	if err != nil {
+		return adapter.BatchResult{}, err
+	}
+	schema, table, safeTable, err := resolveTableRef(ctx, tx, entity.Table, defSchema)
+	if err != nil {
+		return adapter.BatchResult{}, fmt.Errorf("invalid table %q: %w", entity.Table, err)
+	}
+
+	rawIDs, _, err := selectBatchIDs(ctx, tx, req, defSchema, schema, table, safeTable, safePK, safeTrigger, safeMarker)
 	if err != nil {
 		return adapter.BatchResult{}, err
 	}
@@ -460,7 +474,7 @@ func (s *entitySession) AnonymizeBatch(ctx context.Context, req adapter.BatchReq
 	updated := int(tag.RowsAffected())
 	tableCounts := []audit.TableCount{{
 		TableSchema:  schema,
-		TableName:    entity.Table,
+		TableName:    table,
 		Role:         audit.RoleRoot,
 		RowsAffected: int64(updated),
 	}}

@@ -218,12 +218,18 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 - **Failed & Aborted Run Auditing:** [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go) records error rows in `lethe_audit` for preflight failures (`_preflight`), lock contention, circuit breaker trips, batch failures, and context cancellations using a detached timeout context.
 - **Actor Attribution & Append-Only Audit (Migration 004):** [migrations/004_actor_and_append_only_audit.sql](file:///C:/Programming/Projects/Lethe/migrations/004_actor_and_append_only_audit.sql), [hold/hold.go](file:///C:/Programming/Projects/Lethe/hold/hold.go), [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go) add `created_by`/`released_by` on `lethe_holds`, `actor` on `lethe_audit` (`--actor`, `LETHE_ACTOR`, OS user), and `BEFORE UPDATE OR DELETE` / `BEFORE TRUNCATE` append-only triggers on `lethe_audit` and `lethe_audit_tables` (`ExpectedSchemaVersion = 4`).
 
+### Post-V1 Batch 3: Fit for Real Databases (Completed)
+- **Schema-Qualified Tables:** [policy/validate.go](file:///C:/Programming/Projects/Lethe/policy/validate.go) (`SplitTableName`), [schema/policy.schema.json](file:///C:/Programming/Projects/Lethe/schema/policy.schema.json), [adapter/postgres/descendants.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/descendants.go) (`resolveTableRef`), [adapter/postgres/plan.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/plan.go), [adapter/postgres/preflight.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/preflight.go), [adapter/postgres/postgres.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/postgres.go), and [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go) support `<schema>.<table>` references across preflight, planning, holds, and batch execution.
+- **Backlog Drain (`--up-to-cap`):** [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go) (`RunOptions.UpToCap`, `effectiveRowCap`) and [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go) allow processing up to `min(max_rows_per_run, max_percent_of_table)` without aborting.
+- **Scale Proof & Batch Pause:** [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go) (`RunOptions.BatchPause`, `--batch-pause`), [adapter/postgres/hardening_test.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/hardening_test.go) (`TestHardening_MillionRows` — 490,000 of 1,000,000 rows deleted in 9.77s), and [README.md](file:///C:/Programming/Projects/Lethe/README.md) (Required Indexes & Scale Tuning).
+- **Least-Privilege Role & PG Matrix:** [README.md](file:///C:/Programming/Projects/Lethe/README.md) documents `lethe_runner` minimum grants and supported PostgreSQL versions (15–17); [.github/workflows/ci.yml](file:///C:/Programming/Projects/Lethe/.github/workflows/ci.yml) runs against `15-alpine`, `16-alpine`, and `17-alpine`.
+
 ---
 
-## 4. Current Status: Post-V1 Backlog (Batch 2 Complete, Batch 3 Next)
+## 4. Current Status: Post-V1 Backlog (Batch 3 Complete, Batch 4 Next)
 
-- Batch 2 (Provable Behavior) is complete and passes all unit and live PostgreSQL integration tests (`go test -p 1 -count=1 ./...`).
-- Next up: **Batch 3 — Fit for Real Databases** (see [BACKLOG.md](file:///C:/Programming/Projects/Lethe/BACKLOG.md)).
+- Batch 3 (Fit for Real Databases) is complete and passes all unit and live PostgreSQL integration tests (`go test -p 1 -count=1 ./...`).
+- Next up: **Batch 4 — Release Basics** (see [BACKLOG.md](file:///C:/Programming/Projects/Lethe/BACKLOG.md)).
 
 ---
 

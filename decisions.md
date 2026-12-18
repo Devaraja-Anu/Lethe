@@ -182,3 +182,15 @@ This document records the architectural and design decisions made during the pla
   Audit rows and legal hold mutations lacked operator attribution, and `lethe_audit` could be modified or truncated by the database owner role.
 - **Decision:**
   Migration `004_actor_and_append_only_audit.sql` adds `created_by`/`released_by` to `lethe_holds`, `actor` to `lethe_audit` (resolved from `--actor`, `LETHE_ACTOR`, or OS username), and `BEFORE UPDATE OR DELETE` / `BEFORE TRUNCATE` triggers (`lethe_prevent_audit_mutation`) on `lethe_audit` and `lethe_audit_tables` so audit records cannot be mutated or deleted.
+
+---
+
+## Decision 13: Schema-Qualified Tables & Explicit `--up-to-cap` / `--batch-pause`
+
+- **Status:** Accepted
+- **Context:**
+  Production databases often place target tables outside `current_schema()`, have initial retention backlogs larger than `max_rows_per_run`, and need inter-batch throttling to control WAL/replica lag.
+- **Decision:**
+  1. `policy.SplitTableName` and `resolveTableRef` accept `<table>` or `<schema>.<table>` (validated per segment via `sqlsafe`), defaulting unqualified names to `current_schema()`.
+  2. `lethe run` keeps strict circuit-breaker abort as the default; `--up-to-cap` (`RunOptions.UpToCap`) explicitly bounds each run to `min(max_rows_per_run, floor(max_percent_of_table% * total_rows))`.
+  3. `--batch-pause` (`RunOptions.BatchPause`) inserts a context-cancellable pause between committed batches.

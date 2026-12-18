@@ -249,6 +249,8 @@ func runRun(ctx context.Context, args []string) error {
 	fs.StringVar(policyPath, "policy", "policy.yaml", "Path to retention policy YAML file")
 	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
 	apply := fs.Bool("apply", false, "Apply deletions/anonymizations (default: dry-run)")
+	upToCap := fs.Bool("up-to-cap", false, "Process up to max_rows_per_run / max_percent_of_table instead of aborting when eligible rows exceed the cap")
+	batchPause := fs.Duration("batch-pause", 0, "Optional pause duration between committed batches to limit database load and replica lag (e.g. 100ms)")
 	actor := fs.String("actor", "", "Operator or process identity recorded in lethe_audit (defaults to LETHE_ACTOR or OS user)")
 
 	if err := fs.Parse(args); err != nil {
@@ -301,6 +303,8 @@ func runRun(ctx context.Context, args []string) error {
 		PolicyHash: policyHash,
 		Actor:      resolvedActor,
 		Apply:      *apply,
+		UpToCap:    *upToCap,
+		BatchPause: *batchPause,
 	})
 	if err != nil {
 		if len(res.Entities) > 0 {
@@ -521,6 +525,13 @@ func runHoldAdd(ctx context.Context, args []string) error {
 	if resolvedTable == "" {
 		return fmt.Errorf("either --table or --entity (with -p policy.yaml) is required")
 	}
+	resolvedSchema := *tableSchema
+	if parsedSchema, parsedTable, err := policy.SplitTableName(resolvedTable); err == nil {
+		if resolvedSchema == "" {
+			resolvedSchema = parsedSchema
+		}
+		resolvedTable = parsedTable
+	}
 
 	until, err := hold.ParseUntil(*untilStr, time.Now().UTC())
 	if err != nil {
@@ -535,7 +546,7 @@ func runHoldAdd(ctx context.Context, args []string) error {
 
 	h, err := hold.Add(ctx, pool, hold.AddParams{
 		Entity:      *entity,
-		TableSchema: *tableSchema,
+		TableSchema: resolvedSchema,
 		TableName:   resolvedTable,
 		PrimaryKey:  resolvedPK,
 		RecordID:    *recordID,

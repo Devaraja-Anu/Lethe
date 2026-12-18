@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -276,8 +277,9 @@ func TestHardening_ScaleAndExplainAnalyze(t *testing.T) {
 			'payload'
 		FROM generate_series(1, 100000) AS g;
 
-		INSERT INTO lethe_holds (entity, record_id, reason)
-		SELECT 'scale_events', g::text, 'Scale hold'
+		TRUNCATE TABLE lethe_holds RESTART IDENTITY;
+		INSERT INTO lethe_holds (table_schema, table_name, record_id, reason)
+		SELECT 'public', 'scale_events', g::text, 'Scale hold'
 		FROM generate_series(1, 5000) AS g;
 
 		ANALYZE scale_events;
@@ -362,6 +364,123 @@ func TestHardening_ScaleAndExplainAnalyze(t *testing.T) {
 	if res.TotalAffected != 45000 {
 		t.Errorf("expected 45000 deleted rows, got %d", res.TotalAffected)
 	}
+}
+
+func TestHardening_MillionRows(t *testing.T) {
+	if os.Getenv("LETHE_SCALE_TEST") != "1" {
+		t.Skip("set LETHE_SCALE_TEST=1 to run the 1,000,000-row scale benchmark")
+	}
+
+	pool := getIntegrationPool(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	setupFixtures(t, ctx, pool)
+
+	if _, err := pool.Exec(ctx, `
+		DROP TABLE IF EXISTS scale_million_events;
+		CREATE TABLE scale_million_events (
+			id         BIGSERIAL PRIMARY KEY,
+			created_at TIMESTAMPTZ NOT NULL,
+			payload    TEXT NOT NULL
+		);
+		CREATE INDEX idx_scale_million_created_at ON scale_million_events (created_at);
+
+		INSERT INTO scale_million_events (created_at, payload)
+		SELECT
+			CASE WHEN g <= 500000 THEN now() - INTERVAL '2 years' ELSE now() - INTERVAL '1 month' END,
+			'payload'
+		FROM generate_series(1, 1000000) AS g;
+
+		TRUNCATE TABLE lethe_holds RESTART IDENTITY;
+		INSERT INTO lethe_holds (table_schema, table_name, record_id, reason)
+		SELECT 'public', 'scale_million_events', g::text, 'Million scale hold'
+		FROM generate_series(1, 10000) AS g;
+
+		ANALYZE scale_million_events;
+		ANALYZE lethe_holds;
+	`); err != nil {
+		t.Fatalf("setup 1M scale_million_events: %v", err)
+	}
+	defer pool.Exec(context.Background(), "DROP TABLE IF EXISTS scale_million_events")
+
+	runStart := time.Now().UTC()
+	cutoff := runStart.AddDate(-1, 0, 0)
+
+	rows, err := pool.Query(ctx, `
+		EXPLAIN (ANALYZE, BUFFERS)
+		SELECT id FROM scale_million_events
+		WHERE created_at IS NOT NULL
+		  AND created_at < $1
+		  AND NOT EXISTS (
+		    SELECT 1 FROM lethe_holds h
+		    WHERE h.table_schema = 'public'
+		      AND h.table_name = 'scale_million_events'
+		      AND h.record_id = scale_million_events.id::text
+		      AND h.released_at IS NULL
+		      AND (h.until IS NULL OR h.until > $2)
+		  )
+		ORDER BY id ASC
+		LIMIT 10000
+		FOR UPDATE SKIP LOCKED
+	`, cutoff, runStart)
+	if err != nil {
+		t.Fatalf("EXPLAIN ANALYZE 1M failed: %v", err)
+	}
+	var planLines []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			rows.Close()
+			t.Fatalf("scan explain line: %v", err)
+		}
+		planLines = append(planLines, line)
+	}
+	rows.Close()
+	planText := strings.Join(planLines, "\n")
+	if strings.Contains(planText, "Seq Scan on lethe_holds") {
+		t.Fatalf("expected index usage on lethe_holds, got Seq Scan:\n%s", planText)
+	}
+
+	pg := postgres.New(pool)
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         10000,
+			MaxRowsPerRun:     500000,
+			MaxPercentOfTable: 60,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "scale_million_events",
+				Table:      "scale_million_events",
+				PrimaryKey: "id",
+				Trigger:    "created_at",
+				Retention:  "1y",
+				Action:     policy.ActionDelete,
+			},
+		},
+	}
+
+	start := time.Now()
+	res, err := engine.Run(ctx, pg, pol, engine.RunOptions{
+		RunID:      uuid.New(),
+		RunStart:   runStart,
+		PolicyHash: "scale-1m",
+		Actor:      "scale-test",
+		Apply:      true,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("1M scale run failed: %v", err)
+	}
+	if res.TotalAffected != 490000 {
+		t.Fatalf("expected 490000 deleted rows, got %d", res.TotalAffected)
+	}
+	t.Logf("Deleted 490,000 of 1,000,000 rows (10,000 held) in %v", elapsed)
 }
 
 func TestHardening_PostRunInvariant(t *testing.T) {

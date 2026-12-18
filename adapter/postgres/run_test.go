@@ -9,6 +9,7 @@ import (
 
 	"github.com/devaraja-anu/lethe/adapter/postgres"
 	"github.com/devaraja-anu/lethe/engine"
+	"github.com/devaraja-anu/lethe/hold"
 	"github.com/devaraja-anu/lethe/policy"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -169,11 +170,11 @@ func TestRun_DryRunAndAudit_Integration(t *testing.T) {
 		}
 
 		var auditCount int
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1", runID).Scan(&auditCount); err != nil {
+		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1 AND error IS NOT NULL", runID).Scan(&auditCount); err != nil {
 			t.Fatalf("count audit rows: %v", err)
 		}
-		if auditCount != 0 {
-			t.Errorf("expected 0 audit rows on preflight failure, got %d", auditCount)
+		if auditCount != 1 {
+			t.Errorf("expected 1 failure audit row on preflight failure, got %d", auditCount)
 		}
 	})
 }
@@ -412,11 +413,11 @@ func TestRun_ApplyDelete_Integration(t *testing.T) {
 		}
 
 		var auditCount int
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1", runID).Scan(&auditCount); err != nil {
+		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1 AND error IS NOT NULL", runID).Scan(&auditCount); err != nil {
 			t.Fatalf("count audit rows: %v", err)
 		}
-		if auditCount != 0 {
-			t.Errorf("expected 0 audit rows on rolled-back batch, got %d", auditCount)
+		if auditCount != 1 {
+			t.Errorf("expected 1 failure audit row on rolled-back batch, got %d", auditCount)
 		}
 	})
 
@@ -482,11 +483,11 @@ func TestRun_ApplyDelete_Integration(t *testing.T) {
 		}
 
 		var auditCount int
-		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1", runID).Scan(&auditCount); err != nil {
+		if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_audit WHERE run_id = $1 AND error IS NOT NULL", runID).Scan(&auditCount); err != nil {
 			t.Fatalf("count audit rows: %v", err)
 		}
-		if auditCount != 0 {
-			t.Errorf("expected 0 audit rows on cancelled batch, got %d", auditCount)
+		if auditCount != 1 {
+			t.Errorf("expected 1 failure audit row on cancelled batch, got %d", auditCount)
 		}
 
 		lockKey := int32(crc32.ChecksumIEEE([]byte("users")))
@@ -544,8 +545,9 @@ func TestRun_ApplyAnonymize_Integration(t *testing.T) {
 		t.Fatalf("insert held ticket: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
-		INSERT INTO lethe_holds (entity, record_id, reason, basis, until)
-		VALUES ('support_tickets', '5', 'Legal Hold', 'Litigation', NULL)
+		TRUNCATE TABLE lethe_holds RESTART IDENTITY;
+		INSERT INTO lethe_holds (entity, table_schema, table_name, record_id, reason, basis, until)
+		VALUES ('support_tickets', 'public', 'support_tickets', '5', 'Legal Hold', 'Litigation', NULL)
 	`); err != nil {
 		t.Fatalf("insert ticket hold: %v", err)
 	}
@@ -682,6 +684,8 @@ func TestRun_AuditTableCounts_Integration(t *testing.T) {
 	})
 
 	_, err := pool.Exec(ctx, `
+		TRUNCATE TABLE lethe_holds RESTART IDENTITY;
+		DROP TABLE IF EXISTS audit_cnt_grandchild, audit_cnt_direct_cascade, audit_cnt_child, audit_cnt_parent CASCADE;
 		CREATE TABLE audit_cnt_parent (
 			id         BIGINT PRIMARY KEY,
 			created_at TIMESTAMPTZ NOT NULL
@@ -827,5 +831,212 @@ func TestRun_AuditTableCounts_Integration(t *testing.T) {
 		if got[k] != w {
 			t.Errorf("lethe_audit_tables[%v] = %d, want %d", k, got[k], w)
 		}
+	}
+}
+
+func TestRun_SchemaQualifiedTables_Integration(t *testing.T) {
+	pool := getIntegrationPool(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	setupFixtures(t, ctx, pool)
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DROP SCHEMA IF EXISTS lethe_alt CASCADE`)
+	})
+
+	_, err := pool.Exec(ctx, `
+		TRUNCATE TABLE lethe_holds RESTART IDENTITY;
+		DROP SCHEMA IF EXISTS lethe_alt CASCADE;
+		CREATE SCHEMA lethe_alt;
+		CREATE TABLE lethe_alt.events (
+			id         BIGINT PRIMARY KEY,
+			created_at TIMESTAMPTZ NOT NULL
+		);
+		CREATE TABLE lethe_alt.event_items (
+			id       BIGINT PRIMARY KEY,
+			event_id BIGINT NOT NULL REFERENCES lethe_alt.events(id) ON DELETE RESTRICT
+		);
+		CREATE TABLE lethe_alt.event_tags (
+			id       BIGINT PRIMARY KEY,
+			event_id BIGINT NOT NULL REFERENCES lethe_alt.events(id) ON DELETE CASCADE
+		);
+
+		INSERT INTO lethe_alt.events (id, created_at) VALUES
+			(1, '2020-01-01T00:00:00Z'), -- expired, eligible
+			(2, '2020-01-02T00:00:00Z'), -- expired, held
+			(3, '2026-01-01T00:00:00Z'); -- active
+		INSERT INTO lethe_alt.event_items (id, event_id) VALUES
+			(10, 1), (11, 1), (20, 2), (30, 3);
+		INSERT INTO lethe_alt.event_tags (id, event_id) VALUES
+			(100, 1), (200, 2), (300, 3);
+	`)
+	if err != nil {
+		t.Fatalf("create lethe_alt schema: %v", err)
+	}
+
+	if _, err := hold.Add(ctx, pool, hold.AddParams{
+		Entity:      "alt_events",
+		TableSchema: "lethe_alt",
+		TableName:   "events",
+		PrimaryKey:  "id",
+		RecordID:    "2",
+		Reason:      "Alt schema hold",
+		Actor:       "schema-tester",
+	}); err != nil {
+		t.Fatalf("hold.Add on lethe_alt.events: %v", err)
+	}
+
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         10,
+			MaxRowsPerRun:     100,
+			MaxPercentOfTable: 90,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "alt_events",
+				Table:      "lethe_alt.events",
+				PrimaryKey: "id",
+				Trigger:    "created_at",
+				Retention:  "1y",
+				Action:     policy.ActionDelete,
+				Children: []policy.Child{
+					{Table: "lethe_alt.event_items", ForeignKeyColumn: "event_id"},
+				},
+			},
+		},
+	}
+
+	pg := postgres.New(pool)
+	runID := uuid.New()
+	runStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	res, err := engine.Run(ctx, pg, pol, engine.RunOptions{
+		RunID:      runID,
+		RunStart:   runStart,
+		PolicyHash: "schema-qualified",
+		Actor:      "schema-tester",
+		Apply:      true,
+	})
+	if err != nil {
+		t.Fatalf("engine.Run failed: %v", err)
+	}
+	if res.TotalAffected != 1 || res.TotalHeld != 1 {
+		t.Fatalf("got TotalAffected=%d TotalHeld=%d, want 1, 1", res.TotalAffected, res.TotalHeld)
+	}
+
+	var remaining int64
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM lethe_alt.events").Scan(&remaining); err != nil {
+		t.Fatalf("count lethe_alt.events: %v", err)
+	}
+	if remaining != 2 {
+		t.Fatalf("remaining lethe_alt.events = %d, want 2 (held + active)", remaining)
+	}
+
+	var schemaCount int64
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM lethe_audit_tables t
+		JOIN lethe_audit a ON a.id = t.audit_id
+		WHERE a.run_id = $1 AND t.table_schema = 'lethe_alt'
+	`, runID).Scan(&schemaCount); err != nil {
+		t.Fatalf("query lethe_audit_tables schema: %v", err)
+	}
+	if schemaCount != 3 {
+		t.Fatalf("expected 3 lethe_audit_tables rows for lethe_alt, got %d", schemaCount)
+	}
+}
+
+func TestRun_UpToCap_Integration(t *testing.T) {
+	pool := getIntegrationPool(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	ctx := context.Background()
+	setupFixtures(t, ctx, pool)
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS cap_backlog`)
+	})
+
+	if _, err := pool.Exec(ctx, `
+		TRUNCATE TABLE lethe_holds RESTART IDENTITY;
+		DROP TABLE IF EXISTS cap_backlog CASCADE;
+		CREATE TABLE cap_backlog (
+			id         BIGINT PRIMARY KEY,
+			created_at TIMESTAMPTZ NOT NULL
+		);
+		INSERT INTO cap_backlog (id, created_at) VALUES
+			(1, '2020-01-01T00:00:00Z'),
+			(2, '2020-01-02T00:00:00Z'),
+			(3, '2020-01-03T00:00:00Z'),
+			(4, '2020-01-04T00:00:00Z'),
+			(5, '2020-01-05T00:00:00Z');
+	`); err != nil {
+		t.Fatalf("create cap_backlog: %v", err)
+	}
+
+	pol := &policy.Policy{
+		Version: 1,
+		Defaults: policy.Defaults{
+			BatchSize:         2,
+			MaxRowsPerRun:     2,
+			MaxPercentOfTable: 100,
+		},
+		Entities: []policy.EntityPolicy{
+			{
+				Name:       "cap_backlog",
+				Table:      "cap_backlog",
+				PrimaryKey: "id",
+				Trigger:    "created_at",
+				Retention:  "1y",
+				Action:     policy.ActionDelete,
+			},
+		},
+	}
+
+	pg := postgres.New(pool)
+	runStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	// Without UpToCap, 5 > MaxRowsPerRun(2) aborts.
+	_, err := engine.Run(ctx, pg, pol, engine.RunOptions{
+		RunID:    uuid.New(),
+		RunStart: runStart,
+		Apply:    true,
+	})
+	var cbErr *engine.CircuitBreakerError
+	if !errors.As(err, &cbErr) {
+		t.Fatalf("expected CircuitBreakerError without UpToCap, got %v", err)
+	}
+
+	// With UpToCap, 3 consecutive runs drain 2 + 2 + 1 = 5 rows cleanly.
+	wantAffected := []int64{2, 2, 1}
+	for i, want := range wantAffected {
+		res, err := engine.Run(ctx, pg, pol, engine.RunOptions{
+			RunID:    uuid.New(),
+			RunStart: runStart,
+			Apply:    true,
+			UpToCap:  true,
+		})
+		if err != nil {
+			t.Fatalf("UpToCap run %d failed: %v", i+1, err)
+		}
+		if res.TotalAffected != want {
+			t.Fatalf("UpToCap run %d TotalAffected = %d, want %d", i+1, res.TotalAffected, want)
+		}
+	}
+
+	var remaining int64
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM cap_backlog").Scan(&remaining); err != nil {
+		t.Fatalf("count cap_backlog: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("remaining cap_backlog = %d, want 0", remaining)
 	}
 }
