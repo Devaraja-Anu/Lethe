@@ -25,6 +25,10 @@ const (
 // Preflight verifies all entities in a policy against the storage adapter.
 // A non-empty []Issue indicates schema or FK safety violations; error indicates an adapter/query failure.
 func Preflight(ctx context.Context, a adapter.Adapter, pol *policy.Policy) ([]Issue, error) {
+	if err := a.ResolveHolds(ctx, pol.Entities); err != nil {
+		return nil, fmt.Errorf("resolve holds: %w", err)
+	}
+
 	var allIssues []Issue
 	for _, entity := range pol.Entities {
 		issues, err := PreflightEntity(ctx, a, entity)

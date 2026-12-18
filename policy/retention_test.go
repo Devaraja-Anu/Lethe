@@ -128,10 +128,16 @@ func TestRetention_Cutoff_CalendarArithmetic(t *testing.T) {
 			expected:  time.Date(2020, time.February, 29, 14, 0, 0, 0, utc),
 		},
 		{
-			name:      "leap year: Feb 29 minus 1 year normalizes forward to March 1 (ADR 2 AddDate)",
+			name:      "leap year: Feb 29 2024 minus 1 year clamps to Feb 28 2023",
 			runStart:  time.Date(2024, time.February, 29, 14, 0, 0, 0, utc),
 			retention: policy.Retention{Years: 1},
-			expected:  time.Date(2023, time.March, 1, 14, 0, 0, 0, utc),
+			expected:  time.Date(2023, time.February, 28, 14, 0, 0, 0, utc),
+		},
+		{
+			name:      "leap year: Feb 29 2028 minus 1 year clamps to Feb 28 2027",
+			runStart:  time.Date(2028, time.February, 29, 14, 0, 0, 0, utc),
+			retention: policy.Retention{Years: 1},
+			expected:  time.Date(2027, time.February, 28, 14, 0, 0, 0, utc),
 		},
 		{
 			name:      "non-leap year Feb 28 minus 1 year retains Feb 28 in prior leap year",
@@ -140,22 +146,40 @@ func TestRetention_Cutoff_CalendarArithmetic(t *testing.T) {
 			expected:  time.Date(2024, time.February, 28, 14, 0, 0, 0, utc),
 		},
 		{
-			name:      "month-end normalization: March 31 minus 1 month normalizes to March 2 (Feb 31 does not exist)",
+			name:      "month-end clamping: March 31 2024 minus 1 month clamps to Feb 29",
 			runStart:  time.Date(2024, time.March, 31, 0, 0, 0, 0, utc),
 			retention: policy.Retention{Months: 1},
-			expected:  time.Date(2024, time.March, 2, 0, 0, 0, 0, utc), // Feb 29 + 2 days = March 2 in 2024
+			expected:  time.Date(2024, time.February, 29, 0, 0, 0, 0, utc),
 		},
 		{
-			name:      "month-end normalization: May 31 minus 1 month normalizes to May 1 (April has 30 days)",
+			name:      "month-end clamping: March 31 2026 minus 1 month clamps to Feb 28",
+			runStart:  time.Date(2026, time.March, 31, 0, 0, 0, 0, utc),
+			retention: policy.Retention{Months: 1},
+			expected:  time.Date(2026, time.February, 28, 0, 0, 0, 0, utc),
+		},
+		{
+			name:      "month-end clamping: May 31 minus 1 month clamps to April 30",
 			runStart:  time.Date(2024, time.May, 31, 0, 0, 0, 0, utc),
 			retention: policy.Retention{Months: 1},
-			expected:  time.Date(2024, time.May, 1, 0, 0, 0, 0, utc), // April 30 + 1 day = May 1
+			expected:  time.Date(2024, time.April, 30, 0, 0, 0, 0, utc),
 		},
 		{
-			name:      "month-end normalization: October 31 minus 1 month normalizes to October 1 (September has 30 days)",
+			name:      "month-end clamping: October 31 minus 1 month clamps to September 30",
 			runStart:  time.Date(2024, time.October, 31, 0, 0, 0, 0, utc),
 			retention: policy.Retention{Months: 1},
-			expected:  time.Date(2024, time.October, 1, 0, 0, 0, 0, utc), // Sept 30 + 1 day = October 1
+			expected:  time.Date(2024, time.September, 30, 0, 0, 0, 0, utc),
+		},
+		{
+			name:      "clamps years/months before subtracting days",
+			runStart:  time.Date(2026, time.March, 31, 12, 0, 0, 0, utc),
+			retention: policy.Retention{Months: 1, Days: 5},
+			expected:  time.Date(2026, time.February, 23, 12, 0, 0, 0, utc),
+		},
+		{
+			name:      "non-UTC input is normalized to UTC",
+			runStart:  time.Date(2028, time.March, 1, 1, 0, 0, 0, time.FixedZone("IST", 5*3600+30*60)), // 2028-02-29 19:30 UTC
+			retention: policy.Retention{Years: 1},
+			expected:  time.Date(2027, time.February, 28, 19, 30, 0, 0, utc),
 		},
 		{
 			name:      "zero duration returns exact runStart time",
@@ -177,9 +201,9 @@ func TestRetention_Cutoff_CalendarArithmetic(t *testing.T) {
 				t.Errorf("Retention.Cutoff() = %v; want %v", gotMethod, tc.expected)
 			}
 
-			// Ensure timezone is strictly preserved
-			if gotFunc.Location() != tc.runStart.Location() {
-				t.Errorf("Cutoff() location = %v; want %v", gotFunc.Location(), tc.runStart.Location())
+			// Ensure result is always in UTC
+			if gotFunc.Location() != time.UTC {
+				t.Errorf("Cutoff() location = %v; want UTC", gotFunc.Location())
 			}
 		})
 	}

@@ -206,12 +206,19 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 - **CLI Polish:** [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go).
   - Updated `lethe --help` with `DATABASE_URL` and exit code documentation; verified `migrate`, `plan`, and `hold list` end-to-end against PostgreSQL.
 
+### Post-V1 Batch 1: Correctness Fixes (Completed)
+- **Month-End Math:** [policy/retention.go](file:///C:/Programming/Projects/Lethe/policy/retention.go) clamps day-of-month in UTC after subtracting years/months before subtracting days.
+- **Dry-Run Circuit Breakers:** [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go), [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go) evaluate `CheckCircuitBreakers` in dry-run, record breaker errors in `lethe_audit.error`, evaluate remaining entities, and exit non-zero with `CircuitBreakerError`.
+- **Physical-Table Holds & Migration 002:** [migrations/002_holds_physical_table.sql](file:///C:/Programming/Projects/Lethe/migrations/002_holds_physical_table.sql) adds `table_schema`, `table_name`, nullable `entity`, and `idx_lethe_holds_active_table`; `ExpectedSchemaVersion` bumped to `2`.
+- **Hold Locking, Validation & Backfill:** [hold/hold.go](file:///C:/Programming/Projects/Lethe/hold/hold.go) acquires `pg_advisory_xact_lock(0x4C484C44, 1)` with `lock_timeout` in `READ COMMITTED` and verifies target record existence; [adapter/postgres/postgres.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/postgres.go) takes `pg_advisory_xact_lock_shared(0x4C484C44, 1)` in `READ COMMITTED` per batch and implements `ResolveHolds` backfill/refusal.
+- **Cascade Preflight & Descendant Holds:** [adapter/postgres/descendants.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/descendants.go), [adapter/postgres/preflight.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/preflight.go), [adapter/postgres/plan.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/plan.go) traverse `ON DELETE CASCADE` and `children` edges for transitive FK preflight and descendant hold protection.
+
 ---
 
-## 4. Current Status: V1 Complete (Steps 0–14)
+## 4. Current Status: Post-V1 Backlog (Batch 1 Complete, Batch 2 Next)
 
-- All V1 milestones (`0` through `14`) are implemented and verified with unit and PostgreSQL integration/hardening tests.
-- Ready for staging dogfooding by the owner on a real project database.
+- Batch 1 (Correctness) is complete and passes all unit and live PostgreSQL integration tests (`go test -p 1 -count=1 ./...`).
+- Next up: **Batch 2 — Provable Behavior** (see [BACKLOG.md](file:///C:/Programming/Projects/Lethe/BACKLOG.md)).
 
 ---
 

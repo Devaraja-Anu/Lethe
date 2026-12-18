@@ -17,6 +17,10 @@ type PlanResult = adapter.RetentionSummary
 
 // Plan computes the retention breakdown summary for all entities configured in a policy.
 func Plan(ctx context.Context, a adapter.Adapter, pol *policy.Policy, runStart time.Time) (RetentionSummary, error) {
+	if err := a.ResolveHolds(ctx, pol.Entities); err != nil {
+		return RetentionSummary{}, fmt.Errorf("resolve holds: %w", err)
+	}
+
 	summary := RetentionSummary{
 		RunStart: runStart,
 		Entities: make([]EntitySummary, 0, len(pol.Entities)),

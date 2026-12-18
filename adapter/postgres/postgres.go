@@ -10,7 +10,9 @@ import (
 
 	"github.com/devaraja-anu/lethe/adapter"
 	"github.com/devaraja-anu/lethe/audit"
+	"github.com/devaraja-anu/lethe/hold"
 	"github.com/devaraja-anu/lethe/internal/sqlsafe"
+	"github.com/devaraja-anu/lethe/policy"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -26,6 +28,71 @@ type Adapter struct {
 // New constructs a PostgreSQL adapter wrapping pool.
 func New(pool *pgxpool.Pool) *Adapter {
 	return &Adapter{pool: pool}
+}
+
+// ResolveHolds backfills table_schema and table_name for legacy active holds
+// using the policy's entity-to-table mapping, and refuses to run if any active
+// hold cannot be resolved.
+func (a *Adapter) ResolveHolds(ctx context.Context, entities []policy.EntityPolicy) error {
+	rows, err := a.pool.Query(ctx, `
+		SELECT id, COALESCE(entity, '')
+		FROM lethe_holds
+		WHERE released_at IS NULL
+		  AND (table_schema IS NULL OR table_name IS NULL)
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("query unresolved active holds: %w", err)
+	}
+
+	type unresolvedHold struct {
+		id     int64
+		entity string
+	}
+	var pending []unresolvedHold
+	for rows.Next() {
+		var u unresolvedHold
+		if err := rows.Scan(&u.id, &u.entity); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan unresolved active hold: %w", err)
+		}
+		pending = append(pending, u)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate unresolved active holds: %w", err)
+	}
+	rows.Close()
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	schema, err := currentSchema(ctx, a.pool)
+	if err != nil {
+		return err
+	}
+
+	entityTables := make(map[string]string, len(entities))
+	for _, e := range entities {
+		entityTables[e.Name] = e.Table
+	}
+
+	for _, u := range pending {
+		tableName, ok := entityTables[u.entity]
+		if !ok || tableName == "" {
+			return fmt.Errorf("active hold #%d has unresolvable entity %q: cannot resolve physical table from policy", u.id, u.entity)
+		}
+		if _, err := a.pool.Exec(ctx, `
+			UPDATE lethe_holds
+			SET table_schema = $1, table_name = $2
+			WHERE id = $3
+			  AND (table_schema IS NULL OR table_name IS NULL)
+		`, schema, tableName, u.id); err != nil {
+			return fmt.Errorf("backfill active hold #%d: %w", u.id, err)
+		}
+	}
+	return nil
 }
 
 // WriteAudit persists a single PII-free audit record into lethe_audit.
@@ -79,7 +146,7 @@ func (s *entitySession) Close() error {
 }
 
 func (s *entitySession) beginBatchTx(ctx context.Context, req adapter.BatchRequest) (pgx.Tx, error) {
-	tx, err := s.conn.Begin(ctx)
+	tx, err := s.conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin batch %d tx: %w", req.BatchNo, err)
 	}
@@ -92,6 +159,13 @@ func (s *entitySession) beginBatchTx(ctx context.Context, req adapter.BatchReque
 		_ = tx.Rollback(context.Background())
 		return nil, fmt.Errorf("set statement_timeout: %w", err)
 	}
+
+	// Acquire the shared global hold lock as a separate statement before selecting
+	// candidates so newly committed hold.Add transactions are visible in READ COMMITTED.
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1, $2)", hold.HoldLockNamespace, hold.HoldLockKey); err != nil {
+		_ = tx.Rollback(context.Background())
+		return nil, fmt.Errorf("acquire shared hold lock: %w", err)
+	}
 	return tx, nil
 }
 
@@ -103,6 +177,15 @@ func selectBatchIDs(
 ) ([]any, error) {
 	entity := req.Entity
 
+	schema, err := currentSchema(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	descendants, err := discoverDescendants(ctx, tx, schema, entity)
+	if err != nil {
+		return nil, fmt.Errorf("discover descendants for %q: %w", entity.Name, err)
+	}
+
 	holdPredicate := ""
 	if entity.HoldIf != "" {
 		holdPredicate = fmt.Sprintf("AND NOT (%s)", entity.HoldIf)
@@ -113,25 +196,25 @@ func selectBatchIDs(
 		markerPredicate = fmt.Sprintf("AND %s IS NULL", safeMarker)
 	}
 
+	args := []any{req.Cutoff, req.RunStart, req.Limit}
+	holdExistsSQL, err := buildHoldExistsExpr(safeTable, schema, entity.Table, entity.PrimaryKey, descendants, "$2", &args)
+	if err != nil {
+		return nil, fmt.Errorf("build hold predicate for %q: %w", entity.Name, err)
+	}
+
 	selectSQL := fmt.Sprintf(`
 		SELECT %s FROM %s
 		WHERE %s IS NOT NULL
 		  AND %s < $1
 		  %s
 		  %s
-		  AND NOT EXISTS (
-		    SELECT 1 FROM lethe_holds h
-		    WHERE h.entity = $2
-		      AND h.record_id = %s.%s::text
-		      AND h.released_at IS NULL
-		      AND (h.until IS NULL OR h.until > $3)
-		  )
+		  AND NOT %s
 		ORDER BY %s ASC
-		LIMIT $4
+		LIMIT $3
 		FOR UPDATE SKIP LOCKED
-	`, safePK, safeTable, safeTrigger, safeTrigger, markerPredicate, holdPredicate, safeTable, safePK, safePK)
+	`, safePK, safeTable, safeTrigger, safeTrigger, markerPredicate, holdPredicate, holdExistsSQL, safePK)
 
-	rows, err := tx.Query(ctx, selectSQL, req.Cutoff, entity.Name, req.RunStart, req.Limit)
+	rows, err := tx.Query(ctx, selectSQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("select batch %d candidates: %w", req.BatchNo, err)
 	}

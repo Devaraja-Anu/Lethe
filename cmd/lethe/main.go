@@ -297,6 +297,9 @@ func runRun(ctx context.Context, args []string) error {
 		Apply:      *apply,
 	})
 	if err != nil {
+		if len(res.Entities) > 0 {
+			printRunResult(res)
+		}
 		return err
 	}
 
@@ -323,9 +326,13 @@ func printRunResult(res engine.RunResult) {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintf(w, "BATCH\tENTITY\tTABLE\tACTION\tCUTOFF (UTC)\t%s\tHELD\n", affectCol)
+	fmt.Fprintf(w, "BATCH\tENTITY\tTABLE\tACTION\tCUTOFF (UTC)\t%s\tHELD\tSTATUS\n", affectCol)
 	for _, er := range res.Entities {
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%d\n",
+		status := "OK"
+		if er.Error != "" {
+			status = "ERROR: " + er.Error
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
 			er.BatchNo,
 			er.EntityName,
 			er.TableName,
@@ -333,6 +340,7 @@ func printRunResult(res engine.RunResult) {
 			er.Cutoff.Format("2006-01-02 15:04:05"),
 			er.RowsAffected,
 			er.RowsHeld,
+			status,
 		)
 	}
 	w.Flush()
@@ -452,7 +460,10 @@ func connectHoldPool(ctx context.Context, dbFlag string) (*pgxpool.Pool, error) 
 
 func runHoldAdd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("hold add", flag.ExitOnError)
-	entity := fs.String("entity", "", "Logical entity name (required)")
+	policyPath := fs.String("p", "", "Path to policy YAML (used to resolve --entity to its table)")
+	entity := fs.String("entity", "", "Logical entity name (resolved via -p policy.yaml)")
+	tableSchema := fs.String("schema", "", "Target table schema (defaults to current_schema())")
+	tableName := fs.String("table", "", "Target physical table name (required if --entity is omitted)")
 	recordID := fs.String("id", "", "Primary key value of the record to hold (required)")
 	reason := fs.String("reason", "", "Reason for the legal hold (required)")
 	basis := fs.String("basis", "", "Legal or regulatory basis (optional, e.g. 'RBI KYC')")
@@ -461,6 +472,34 @@ func runHoldAdd(ctx context.Context, args []string) error {
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	resolvedTable := *tableName
+	var resolvedPK string
+	if *entity != "" && resolvedTable == "" {
+		pPath := *policyPath
+		if pPath == "" {
+			pPath = "policy.yaml"
+		}
+		pol, _, err := policy.LoadFileWithHash(pPath)
+		if err != nil {
+			return fmt.Errorf("load policy %q to resolve entity %q: %w", pPath, *entity, err)
+		}
+		found := false
+		for _, e := range pol.Entities {
+			if e.Name == *entity {
+				resolvedTable = e.Table
+				resolvedPK = e.PrimaryKey
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("entity %q not found in policy %q", *entity, pPath)
+		}
+	}
+	if resolvedTable == "" {
+		return fmt.Errorf("either --table or --entity (with -p policy.yaml) is required")
 	}
 
 	until, err := hold.ParseUntil(*untilStr, time.Now().UTC())
@@ -475,11 +514,14 @@ func runHoldAdd(ctx context.Context, args []string) error {
 	defer pool.Close()
 
 	h, err := hold.Add(ctx, pool, hold.AddParams{
-		Entity:   *entity,
-		RecordID: *recordID,
-		Reason:   *reason,
-		Basis:    *basis,
-		Until:    until,
+		Entity:      *entity,
+		TableSchema: *tableSchema,
+		TableName:   resolvedTable,
+		PrimaryKey:  resolvedPK,
+		RecordID:    *recordID,
+		Reason:      *reason,
+		Basis:       *basis,
+		Until:       until,
 	})
 	if err != nil {
 		return err
@@ -493,14 +535,20 @@ func runHoldAdd(ctx context.Context, args []string) error {
 	if h.Basis != nil {
 		basisDisplay = *h.Basis
 	}
-	fmt.Printf("Hold #%d created: entity=%s record_id=%s basis=%s until=%s\n",
-		h.ID, h.Entity, h.RecordID, basisDisplay, untilDisplay)
+	entityDisplay := "-"
+	if h.Entity != nil {
+		entityDisplay = *h.Entity
+	}
+	fmt.Printf("Hold #%d created: table=%s.%s entity=%s record_id=%s basis=%s until=%s\n",
+		h.ID, h.TableSchema, h.TableName, entityDisplay, h.RecordID, basisDisplay, untilDisplay)
 	return nil
 }
 
 func runHoldList(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("hold list", flag.ExitOnError)
 	entity := fs.String("entity", "", "Filter by entity name (optional)")
+	tableSchema := fs.String("schema", "", "Filter by table schema (optional)")
+	tableName := fs.String("table", "", "Filter by table name (optional)")
 	all := fs.Bool("all", false, "Include expired and released holds")
 	dbURL := fs.String("db", "", "PostgreSQL connection string (defaults to DATABASE_URL)")
 
@@ -517,6 +565,8 @@ func runHoldList(ctx context.Context, args []string) error {
 	now := time.Now().UTC()
 	holds, err := hold.List(ctx, pool, hold.ListFilter{
 		Entity:          *entity,
+		TableSchema:     *tableSchema,
+		TableName:       *tableName,
 		IncludeInactive: *all,
 		Now:             now,
 	})
@@ -530,8 +580,16 @@ func runHoldList(ctx context.Context, args []string) error {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "ID\tENTITY\tRECORD_ID\tSTATUS\tREASON\tBASIS\tUNTIL\tCREATED_AT\tRELEASED_AT")
+	fmt.Fprintln(w, "ID\tTABLE\tENTITY\tRECORD_ID\tSTATUS\tREASON\tBASIS\tUNTIL\tCREATED_AT\tRELEASED_AT")
 	for _, h := range holds {
+		entityDisplay := "-"
+		if h.Entity != nil {
+			entityDisplay = *h.Entity
+		}
+		tableDisplay := h.TableName
+		if h.TableSchema != "" {
+			tableDisplay = h.TableSchema + "." + h.TableName
+		}
 		basis := "-"
 		if h.Basis != nil {
 			basis = *h.Basis
@@ -544,9 +602,10 @@ func runHoldList(ctx context.Context, args []string) error {
 		if h.ReleasedAt != nil {
 			released = h.ReleasedAt.UTC().Format("2006-01-02 15:04:05")
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			h.ID,
-			h.Entity,
+			tableDisplay,
+			entityDisplay,
 			h.RecordID,
 			h.Status(now),
 			h.Reason,
@@ -583,7 +642,11 @@ func runHoldRelease(ctx context.Context, args []string) error {
 		return err
 	}
 
-	fmt.Printf("Hold #%d released: entity=%s record_id=%s released_at=%s\n",
-		h.ID, h.Entity, h.RecordID, h.ReleasedAt.UTC().Format(time.RFC3339))
+	entityDisplay := "-"
+	if h.Entity != nil {
+		entityDisplay = *h.Entity
+	}
+	fmt.Printf("Hold #%d released: table=%s.%s entity=%s record_id=%s released_at=%s\n",
+		h.ID, h.TableSchema, h.TableName, entityDisplay, h.RecordID, h.ReleasedAt.UTC().Format(time.RFC3339))
 	return nil
 }

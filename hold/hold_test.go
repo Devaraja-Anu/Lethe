@@ -155,9 +155,11 @@ func TestHold_Integration(t *testing.T) {
 	// 1. Add an active hold on eligible user 1.
 	until := time.Now().UTC().Add(365 * 24 * time.Hour)
 	added, err := hold.Add(ctx, pool, hold.AddParams{
-		Entity:   "users",
-		RecordID: "1",
-		Reason:   "Tax Audit 2026",
+		Entity:     "users",
+		TableName:  "users",
+		PrimaryKey: "id",
+		RecordID:   "1",
+		Reason:     "Tax Audit 2026",
 		Basis:    "Income Tax Act",
 		Until:    &until,
 	})

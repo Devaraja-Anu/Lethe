@@ -17,6 +17,10 @@ var ErrAdvisoryLockHeld = errors.New("advisory lock already held by another run"
 
 // Adapter defines the storage-layer contract required by the retention engine.
 type Adapter interface {
+	// ResolveHolds backfills physical table metadata for legacy active holds and
+	// refuses to run if any active hold cannot be resolved against the policy.
+	ResolveHolds(ctx context.Context, entities []policy.EntityPolicy) error
+
 	// PreflightEntity inspects database metadata and foreign keys for a single entity.
 	PreflightEntity(ctx context.Context, entity policy.EntityPolicy) ([]Issue, error)
 

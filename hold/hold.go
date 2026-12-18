@@ -7,8 +7,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devaraja-anu/lethe/internal/sqlsafe"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	// HoldLockNamespace is the 32-bit advisory lock namespace ("LHLD") for coordinating
+	// legal hold insertions against active retention batches.
+	HoldLockNamespace int32 = 0x4C484C44
+
+	// HoldLockKey is the global hold lock key within HoldLockNamespace.
+	HoldLockKey int32 = 1
+
+	// DefaultHoldLockTimeout bounds how long hold.Add waits for in-flight batches.
+	DefaultHoldLockTimeout = 5 * time.Second
 )
 
 var (
@@ -17,6 +30,9 @@ var (
 
 	// ErrHoldAlreadyReleased is returned when attempting to release an already-released hold.
 	ErrHoldAlreadyReleased = errors.New("hold already released")
+
+	// ErrRecordNotFound is returned when the target record does not exist in the target table.
+	ErrRecordNotFound = errors.New("target record not found")
 )
 
 // Status represents the lifecycle state of a legal hold at a point in time.
@@ -30,14 +46,16 @@ const (
 
 // Hold mirrors a row in lethe_holds.
 type Hold struct {
-	ID         int64
-	Entity     string
-	RecordID   string
-	Reason     string
-	Basis      *string
-	Until      *time.Time
-	CreatedAt  time.Time
-	ReleasedAt *time.Time
+	ID          int64
+	Entity      *string
+	TableSchema string
+	TableName   string
+	RecordID    string
+	Reason      string
+	Basis       *string
+	Until       *time.Time
+	CreatedAt   time.Time
+	ReleasedAt  *time.Time
 }
 
 // Status computes whether the hold is active, expired, or released at now.
@@ -79,26 +97,53 @@ func ParseUntil(raw string, now time.Time) (*time.Time, error) {
 
 // AddParams configures a new legal hold insertion.
 type AddParams struct {
-	Entity   string
-	RecordID string
-	Reason   string
-	Basis    string
-	Until    *time.Time
+	Entity      string
+	TableSchema string
+	TableName   string
+	PrimaryKey  string
+	RecordID    string
+	Reason      string
+	Basis       string
+	Until       *time.Time
+	LockTimeout time.Duration
 }
 
-// Add inserts a new legal hold into lethe_holds.
+// Add inserts a new legal hold into lethe_holds under the global exclusive hold lock,
+// verifying the target table and record exist before committing.
 func Add(ctx context.Context, pool *pgxpool.Pool, p AddParams) (Hold, error) {
 	entity := strings.TrimSpace(p.Entity)
+	tableSchema := strings.TrimSpace(p.TableSchema)
+	tableName := strings.TrimSpace(p.TableName)
+	pkCol := strings.TrimSpace(p.PrimaryKey)
 	recordID := strings.TrimSpace(p.RecordID)
 	reason := strings.TrimSpace(p.Reason)
-	if entity == "" {
-		return Hold{}, fmt.Errorf("entity is required")
+
+	if tableName == "" {
+		return Hold{}, fmt.Errorf("table_name is required")
+	}
+	if err := sqlsafe.Validate(tableName); err != nil {
+		return Hold{}, fmt.Errorf("invalid table_name %q: %w", tableName, err)
+	}
+	if tableSchema != "" {
+		if err := sqlsafe.Validate(tableSchema); err != nil {
+			return Hold{}, fmt.Errorf("invalid table_schema %q: %w", tableSchema, err)
+		}
+	}
+	if pkCol != "" {
+		if err := sqlsafe.Validate(pkCol); err != nil {
+			return Hold{}, fmt.Errorf("invalid primary_key %q: %w", pkCol, err)
+		}
 	}
 	if recordID == "" {
 		return Hold{}, fmt.Errorf("record_id is required")
 	}
 	if reason == "" {
 		return Hold{}, fmt.Errorf("reason is required")
+	}
+
+	var entityPtr *string
+	if entity != "" {
+		entityPtr = &entity
 	}
 
 	var basisPtr *string
@@ -115,16 +160,124 @@ func Add(ctx context.Context, pool *pgxpool.Pool, p AddParams) (Hold, error) {
 		untilPtr = &u
 	}
 
+	lockTimeout := p.LockTimeout
+	if lockTimeout <= 0 {
+		lockTimeout = DefaultHoldLockTimeout
+	}
+	lockTimeoutMs := lockTimeout.Milliseconds()
+	if lockTimeoutMs < 1 {
+		lockTimeoutMs = 1
+	}
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return Hold{}, fmt.Errorf("begin hold tx: %w", err)
+	}
+	defer tx.Rollback(context.Background())
+
+	if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", fmt.Sprintf("%d", lockTimeoutMs)); err != nil {
+		return Hold{}, fmt.Errorf("set lock_timeout: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", HoldLockNamespace, HoldLockKey); err != nil {
+		return Hold{}, fmt.Errorf("acquire exclusive hold lock: %w", err)
+	}
+
+	if tableSchema == "" {
+		if err := tx.QueryRow(ctx, "SELECT current_schema()").Scan(&tableSchema); err != nil {
+			return Hold{}, fmt.Errorf("resolve current_schema: %w", err)
+		}
+		if err := sqlsafe.Validate(tableSchema); err != nil {
+			return Hold{}, fmt.Errorf("invalid resolved schema %q: %w", tableSchema, err)
+		}
+	}
+
+	var tableOID uint32
+	err = tx.QueryRow(ctx, `
+		SELECT c.oid
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1
+		  AND c.relname = $2
+		  AND c.relkind IN ('r', 'p')
+	`, tableSchema, tableName).Scan(&tableOID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Hold{}, fmt.Errorf("table %s.%s does not exist", tableSchema, tableName)
+	}
+	if err != nil {
+		return Hold{}, fmt.Errorf("lookup table %s.%s: %w", tableSchema, tableName, err)
+	}
+
+	if pkCol == "" {
+		pkRows, err := tx.Query(ctx, `
+			SELECT a.attname
+			FROM pg_index i
+			JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+			WHERE i.indrelid = $1
+			  AND i.indisprimary
+			ORDER BY array_position(i.indkey, a.attnum)
+		`, tableOID)
+		if err != nil {
+			return Hold{}, fmt.Errorf("lookup primary key for %s.%s: %w", tableSchema, tableName, err)
+		}
+		var pkCols []string
+		for pkRows.Next() {
+			var col string
+			if err := pkRows.Scan(&col); err != nil {
+				pkRows.Close()
+				return Hold{}, fmt.Errorf("scan primary key for %s.%s: %w", tableSchema, tableName, err)
+			}
+			pkCols = append(pkCols, col)
+		}
+		if err := pkRows.Err(); err != nil {
+			pkRows.Close()
+			return Hold{}, fmt.Errorf("iterate primary key for %s.%s: %w", tableSchema, tableName, err)
+		}
+		pkRows.Close()
+
+		if len(pkCols) == 0 {
+			return Hold{}, fmt.Errorf("table %s.%s has no primary key", tableSchema, tableName)
+		}
+		if len(pkCols) > 1 {
+			return Hold{}, fmt.Errorf("table %s.%s has a composite primary key (%s); holds require a single-column primary key", tableSchema, tableName, strings.Join(pkCols, ", "))
+		}
+		pkCol = pkCols[0]
+		if err := sqlsafe.Validate(pkCol); err != nil {
+			return Hold{}, fmt.Errorf("invalid primary key %q on %s.%s: %w", pkCol, tableSchema, tableName, err)
+		}
+	}
+
+	safeQualifiedTable, err := sqlsafe.QuoteQualified(tableSchema, tableName)
+	if err != nil {
+		return Hold{}, err
+	}
+	safePK, err := sqlsafe.Quote(pkCol)
+	if err != nil {
+		return Hold{}, err
+	}
+
+	var exists bool
+	existsSQL := fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s WHERE %s::text = $1)", safeQualifiedTable, safePK)
+	if err := tx.QueryRow(ctx, existsSQL, recordID).Scan(&exists); err != nil {
+		return Hold{}, fmt.Errorf("verify record %q in %s.%s: %w", recordID, tableSchema, tableName, err)
+	}
+	if !exists {
+		return Hold{}, fmt.Errorf("%w: record %q does not exist in %s.%s", ErrRecordNotFound, recordID, tableSchema, tableName)
+	}
+
 	var h Hold
-	err := pool.QueryRow(ctx, `
-		INSERT INTO lethe_holds (entity, record_id, reason, basis, until)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, entity, record_id, reason, basis, until, created_at, released_at
-	`, entity, recordID, reason, basisPtr, untilPtr).Scan(
-		&h.ID, &h.Entity, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
+	err = tx.QueryRow(ctx, `
+		INSERT INTO lethe_holds (entity, table_schema, table_name, record_id, reason, basis, until)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, released_at
+	`, entityPtr, tableSchema, tableName, recordID, reason, basisPtr, untilPtr).Scan(
+		&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
 	)
 	if err != nil {
 		return Hold{}, fmt.Errorf("insert lethe_holds: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Hold{}, fmt.Errorf("commit hold: %w", err)
 	}
 	return h, nil
 }
@@ -132,6 +285,8 @@ func Add(ctx context.Context, pool *pgxpool.Pool, p AddParams) (Hold, error) {
 // ListFilter controls which holds are returned by List.
 type ListFilter struct {
 	Entity          string
+	TableSchema     string
+	TableName       string
 	IncludeInactive bool
 	Now             time.Time
 }
@@ -150,6 +305,14 @@ func List(ctx context.Context, pool *pgxpool.Pool, f ListFilter) ([]Hold, error)
 		args = append(args, entity)
 		conditions = append(conditions, fmt.Sprintf("entity = $%d", len(args)))
 	}
+	if schema := strings.TrimSpace(f.TableSchema); schema != "" {
+		args = append(args, schema)
+		conditions = append(conditions, fmt.Sprintf("table_schema = $%d", len(args)))
+	}
+	if table := strings.TrimSpace(f.TableName); table != "" {
+		args = append(args, table)
+		conditions = append(conditions, fmt.Sprintf("table_name = $%d", len(args)))
+	}
 
 	if !f.IncludeInactive {
 		args = append(args, now)
@@ -157,7 +320,7 @@ func List(ctx context.Context, pool *pgxpool.Pool, f ListFilter) ([]Hold, error)
 	}
 
 	query := `
-		SELECT id, entity, record_id, reason, basis, until, created_at, released_at
+		SELECT id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, released_at
 		FROM lethe_holds
 	`
 	if len(conditions) > 0 {
@@ -175,7 +338,7 @@ func List(ctx context.Context, pool *pgxpool.Pool, f ListFilter) ([]Hold, error)
 	for rows.Next() {
 		var h Hold
 		if err := rows.Scan(
-			&h.ID, &h.Entity, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
+			&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan lethe_holds: %w", err)
 		}
@@ -199,9 +362,9 @@ func Release(ctx context.Context, pool *pgxpool.Pool, id int64) (Hold, error) {
 		SET released_at = now()
 		WHERE id = $1
 		  AND released_at IS NULL
-		RETURNING id, entity, record_id, reason, basis, until, created_at, released_at
+		RETURNING id, entity, COALESCE(table_schema, ''), COALESCE(table_name, ''), record_id, reason, basis, until, created_at, released_at
 	`, id).Scan(
-		&h.ID, &h.Entity, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
+		&h.ID, &h.Entity, &h.TableSchema, &h.TableName, &h.RecordID, &h.Reason, &h.Basis, &h.Until, &h.CreatedAt, &h.ReleasedAt,
 	)
 	if err == nil {
 		return h, nil

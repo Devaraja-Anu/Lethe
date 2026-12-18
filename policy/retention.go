@@ -90,14 +90,40 @@ func (r Retention) String() string {
 	}
 }
 
-// Cutoff computes the point-in-time timestamp before which database rows are expired:
+// Cutoff computes the point-in-time UTC timestamp before which database rows are expired:
 //
 //	cutoff = runStart - retention
 //
-// Per ADR 2, it uses Go's calendar-aware time.Time.AddDate(-Years, -Months, -Days)
-// rather than nanosecond approximations to prevent leap-year and variable month-length drift.
+// Years and months are subtracted with day-of-month clamping (e.g. 2028-02-29 - 1y = 2027-02-28,
+// 2024-03-31 - 1m = 2024-02-29) before subtracting days, avoiding both nanosecond drift and
+// time.Time.AddDate month-overflow normalization.
 func Cutoff(runStart time.Time, r Retention) time.Time {
-	return runStart.AddDate(-r.Years, -r.Months, -r.Days)
+	t := runStart.UTC()
+	if r.Years != 0 || r.Months != 0 {
+		totalMonths := t.Year()*12 + int(t.Month()-1) - (r.Years*12 + r.Months)
+		targetYear := totalMonths / 12
+		remMonths := totalMonths % 12
+		if remMonths < 0 {
+			remMonths += 12
+			targetYear--
+		}
+		targetMonth := time.Month(remMonths + 1)
+
+		maxDay := daysInMonth(targetYear, targetMonth)
+		day := t.Day()
+		if day > maxDay {
+			day = maxDay
+		}
+		t = time.Date(targetYear, targetMonth, day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+	}
+	if r.Days != 0 {
+		t = t.AddDate(0, 0, -r.Days)
+	}
+	return t
+}
+
+func daysInMonth(year int, month time.Month) int {
+	return time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }
 
 // Cutoff is a convenience method on Retention that calculates the retention cutoff date.

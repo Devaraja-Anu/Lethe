@@ -22,8 +22,7 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 	if err != nil {
 		return adapter.EntitySummary{}, fmt.Errorf("invalid table name %q: %w", entity.Table, err)
 	}
-	safePK, err := sqlsafe.Quote(entity.PrimaryKey)
-	if err != nil {
+	if err := sqlsafe.Validate(entity.PrimaryKey); err != nil {
 		return adapter.EntitySummary{}, fmt.Errorf("invalid primary key %q: %w", entity.PrimaryKey, err)
 	}
 	safeTrigger, err := sqlsafe.Quote(entity.Trigger)
@@ -51,6 +50,21 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 
 	candidateExpr := fmt.Sprintf("(%s IS NOT NULL AND %s AND %s < $1)", safeTrigger, markerNullExpr, safeTrigger)
 
+	schema, err := currentSchema(ctx, a.pool)
+	if err != nil {
+		return adapter.EntitySummary{}, err
+	}
+	descendants, err := discoverDescendants(ctx, a.pool, schema, entity)
+	if err != nil {
+		return adapter.EntitySummary{}, fmt.Errorf("discover descendants for %q: %w", entity.Name, err)
+	}
+
+	args := []any{cutoff, runStart}
+	holdExistsSQL, err := buildHoldExistsExpr(safeTable, schema, entity.Table, entity.PrimaryKey, descendants, "$2", &args)
+	if err != nil {
+		return adapter.EntitySummary{}, fmt.Errorf("build hold predicate for %q: %w", entity.Name, err)
+	}
+
 	query := fmt.Sprintf(`
 		SELECT
 			COUNT(*) AS total_rows,
@@ -65,13 +79,7 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 				%s.*,
 				%s AS is_candidate,
 				CASE
-					WHEN %s THEN EXISTS (
-						SELECT 1 FROM lethe_holds h
-						WHERE h.entity = $2
-						  AND h.record_id = %s.%s::text
-						  AND h.released_at IS NULL
-						  AND (h.until IS NULL OR h.until > $3)
-					)
+					WHEN %s THEN %s
 					ELSE FALSE
 				END AS has_row_hold
 			FROM %s
@@ -86,7 +94,7 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 		safeTable,
 		candidateExpr,
 		candidateExpr,
-		safeTable, safePK,
+		holdExistsSQL,
 		safeTable, safeTable,
 	)
 
@@ -97,7 +105,7 @@ func (a *Adapter) PlanEntity(ctx context.Context, entity policy.EntityPolicy, ru
 	es.Retention = entity.Retention
 	es.Cutoff = cutoff
 
-	row := a.pool.QueryRow(ctx, query, cutoff, entity.Name, runStart)
+	row := a.pool.QueryRow(ctx, query, args...)
 	err = row.Scan(
 		&es.TotalRows,
 		&es.NullTrigger,

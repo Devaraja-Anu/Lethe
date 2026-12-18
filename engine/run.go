@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -50,6 +51,7 @@ type EntityRunResult struct {
 	RowsAffected int64
 	RowsHeld     int64
 	BatchNo      int
+	Error        string
 }
 
 // RunResult summarizes an entire retention run across all configured entities.
@@ -114,6 +116,7 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 
 	// 2. Monotonic batch_no shared across all entities under opts.RunID.
 	batchNo := 0
+	var breakerErrs []error
 	for _, entity := range pol.Entities {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -127,6 +130,14 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 				return result, fmt.Errorf("dry-run entity %q: %w", entity.Name, err)
 			}
 
+			var errPtr *string
+			var errStr string
+			if cbErr := CheckCircuitBreakers(pol.Defaults, summary); cbErr != nil {
+				errStr = cbErr.Error()
+				errPtr = &errStr
+				breakerErrs = append(breakerErrs, cbErr)
+			}
+
 			batchNo++
 			rec := audit.Record{
 				RunID:        opts.RunID,
@@ -138,6 +149,7 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 				Cutoff:       summary.Cutoff,
 				PolicyHash:   opts.PolicyHash,
 				DryRun:       true,
+				Error:        errPtr,
 				StartedAt:    entityStart,
 				FinishedAt:   time.Now().UTC(),
 			}
@@ -153,6 +165,7 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 				RowsAffected: summary.Eligible,
 				RowsHeld:     summary.TotalHeld(),
 				BatchNo:      batchNo,
+				Error:        errStr,
 			})
 			result.TotalAffected += summary.Eligible
 			result.TotalHeld += summary.TotalHeld()
@@ -168,6 +181,10 @@ func Run(ctx context.Context, a adapter.Adapter, pol *policy.Policy, opts RunOpt
 		result.TotalAffected += er.RowsAffected
 		result.TotalHeld += er.RowsHeld
 		result.BatchesWritten = batchNo
+	}
+
+	if len(breakerErrs) > 0 {
+		return result, errors.Join(breakerErrs...)
 	}
 
 	return result, nil

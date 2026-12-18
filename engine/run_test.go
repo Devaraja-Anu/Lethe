@@ -15,12 +15,17 @@ import (
 )
 
 type fakeAdapter struct {
+	resolveHoldsErr error
 	preflightIssues []adapter.Issue
 	preflightErr    error
 	summaries       map[string]adapter.EntitySummary
 	audits          []audit.Record
 	beginErr        error
 	session         *fakeSession
+}
+
+func (f *fakeAdapter) ResolveHolds(_ context.Context, _ []policy.EntityPolicy) error {
+	return f.resolveHoldsErr
 }
 
 func (f *fakeAdapter) PreflightEntity(_ context.Context, entity policy.EntityPolicy) ([]adapter.Issue, error) {
@@ -307,6 +312,66 @@ func TestRun_Orchestration_FakeAdapter(t *testing.T) {
 		}
 		if len(fa.audits) != 0 || fa.session != nil {
 			t.Fatal("expected zero audits and no session on preflight failure")
+		}
+	})
+
+	t.Run("dry-run records breaker error in audit, evaluates remaining entities, and returns CircuitBreakerError", func(t *testing.T) {
+		multiPol := &policy.Policy{
+			Version: 1,
+			Defaults: policy.Defaults{
+				BatchSize:         2,
+				MaxRowsPerRun:     5,
+				MaxPercentOfTable: 50,
+			},
+			Entities: []policy.EntityPolicy{
+				{
+					Name:       "users",
+					Table:      "users",
+					PrimaryKey: "id",
+					Trigger:    "created_at",
+					Retention:  "3y",
+					Action:     policy.ActionDelete,
+				},
+				{
+					Name:       "events",
+					Table:      "events",
+					PrimaryKey: "id",
+					Trigger:    "created_at",
+					Retention:  "1y",
+					Action:     policy.ActionDelete,
+				},
+			},
+		}
+		fa := &fakeAdapter{
+			summaries: map[string]adapter.EntitySummary{
+				"users":  {EntityName: "users", TableName: "users", TotalRows: 100, Eligible: 6, HeldByRow: 1},
+				"events": {EntityName: "events", TableName: "events", TotalRows: 100, Eligible: 2, HeldByRow: 0},
+			},
+		}
+		res, err := engine.Run(context.Background(), fa, multiPol, engine.RunOptions{
+			RunID:      uuid.New(),
+			RunStart:   time.Now().UTC(),
+			PolicyHash: "abc123",
+			Apply:      false,
+		})
+		var cbErr *engine.CircuitBreakerError
+		if !errors.As(err, &cbErr) {
+			t.Fatalf("expected CircuitBreakerError, got %v", err)
+		}
+		if len(res.Entities) != 2 {
+			t.Fatalf("expected 2 entity results (remaining entities still evaluated), got %d", len(res.Entities))
+		}
+		if res.Entities[0].Error == "" || res.Entities[1].Error != "" {
+			t.Fatalf("unexpected entity errors: %+v", res.Entities)
+		}
+		if len(fa.audits) != 2 {
+			t.Fatalf("expected 2 dry_run audits, got %d", len(fa.audits))
+		}
+		if !fa.audits[0].DryRun || fa.audits[0].Error == nil || *fa.audits[0].Error == "" {
+			t.Fatalf("expected first audit to record dry_run=true and breaker error, got %+v", fa.audits[0])
+		}
+		if !fa.audits[1].DryRun || fa.audits[1].Error != nil {
+			t.Fatalf("expected second audit to record dry_run=true and nil error, got %+v", fa.audits[1])
 		}
 	})
 }

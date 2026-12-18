@@ -116,3 +116,49 @@ This document records the architectural and design decisions made during the pla
   4. **CLI Subcommands:** Go standard library `flag` (`flag.NewFlagSet`). Cobra held to minimize third-party dependencies.
   5. **Logging:** Go standard library `log/slog` (structured, strictly PII-free).
   6. **Checksums & Hashes:** Go standard library `crypto/sha256` and `hash/crc32` / `hash/fnv`.
+
+---
+
+## Decision 7: Calendar-Clamped Month-End Cutoff Arithmetic (Amends Decision 2)
+
+- **Status:** Accepted
+- **Context:**
+  `time.Time.AddDate(-Years, -Months, -Days)` normalizes overflowing days forward (e.g. `2026-03-31 - 1m` becomes `2026-03-03`, and `2028-02-29 - 1y` becomes `2027-03-01`).
+- **Decision:**
+  Normalize `runStart` to UTC, subtract `Years` and `Months` while clamping the day-of-month to the last day of the target month (`2028-02-29 - 1y = 2027-02-28`, `2024-03-31 - 1m = 2024-02-29`), and then subtract `Days`.
+
+---
+
+## Decision 8: Two-Tier Hold Locking (`0x4C484C44`) in `READ COMMITTED`
+
+- **Status:** Accepted
+- **Context:**
+  `lethe hold add` previously inserted into `lethe_holds` without coordinating with active `lethe run --apply` batches, creating a race where a hold added mid-run could miss an in-flight `selectBatchIDs` transaction.
+- **Decision:**
+  - Keep the entity-level session advisory lock (`0x4C455448`, `crc32(entityName)`) in `BeginEntity` to prevent overlapping runs.
+  - Add a global hold lock in its own namespace (`0x4C484C44`, key `1`):
+    - Each batch transaction runs in explicit `READ COMMITTED` isolation and executes `SELECT pg_advisory_xact_lock_shared(0x4C484C44, 1)` as a separate statement before selecting candidates.
+    - `hold.Add` runs in `READ COMMITTED` with a bounded `lock_timeout` (default `5s`), acquires `pg_advisory_xact_lock(0x4C484C44, 1)` (exclusive), verifies the target row still exists, inserts into `lethe_holds`, and commits.
+
+---
+
+## Decision 9: Physical-Table Holds & Descendant Hold Enforcement (Amends Decision 4)
+
+- **Status:** Accepted
+- **Context:**
+  Matching holds by logical `entity` name was ambiguous when two entities shared a table or when holds needed to protect child or `ON DELETE CASCADE` descendant rows.
+- **Decision:**
+  - Migration `002_holds_physical_table.sql` adds `table_schema` and `table_name` to `lethe_holds`, makes `entity` nullable, and indexes `(table_schema, table_name, record_id) WHERE released_at IS NULL`.
+  - `ResolveHolds` backfills legacy active holds from the policy and refuses to run if any active hold cannot be resolved.
+  - `PreflightEntity` traverses `ON DELETE CASCADE` and declared `children` edges recursively to catch uncovered transitive FKs.
+  - `PlanEntity` and `selectBatchIDs` check `lethe_holds` across the root table, `entity.Children`, and transitive `ON DELETE CASCADE` descendants; if any descendant is held, the parent row is skipped and counted as `held_by_row`.
+
+---
+
+## Decision 10: Dry-Run Circuit Breaker Prediction
+
+- **Status:** Accepted
+- **Context:**
+  Dry-run previously skipped `CheckCircuitBreakers`, allowing CI or pre-flight dry-runs to pass even when `--apply` would immediately abort.
+- **Decision:**
+  Dry-run evaluates `CheckCircuitBreakers` for every entity, writes the `dry_run = true` `lethe_audit` row with the breaker message in `error`, continues evaluating remaining entities, and exits non-zero with `CircuitBreakerError`.

@@ -28,7 +28,12 @@ type inboundFK struct {
 func (a *Adapter) PreflightEntity(ctx context.Context, entity policy.EntityPolicy) ([]adapter.Issue, error) {
 	var issues []adapter.Issue
 
-	tableOID, exists, err := lookupTableOID(ctx, a.pool, entity.Table)
+	schema, err := currentSchema(ctx, a.pool)
+	if err != nil {
+		return nil, err
+	}
+
+	tableOID, exists, err := lookupTableOID(ctx, a.pool, schema, entity.Table)
 	if err != nil {
 		return nil, fmt.Errorf("lookup table %q: %w", entity.Table, err)
 	}
@@ -87,7 +92,7 @@ func (a *Adapter) PreflightEntity(ctx context.Context, entity policy.EntityPolic
 	case policy.ActionDelete:
 		// 3a. Verify declared children exist and have their FK column.
 		for _, child := range entity.Children {
-			childOID, childExists, err := lookupTableOID(ctx, a.pool, child.Table)
+			childOID, childExists, err := lookupTableOID(ctx, a.pool, schema, child.Table)
 			if err != nil {
 				return nil, fmt.Errorf("lookup child table %q: %w", child.Table, err)
 			}
@@ -115,8 +120,8 @@ func (a *Adapter) PreflightEntity(ctx context.Context, entity policy.EntityPolic
 			}
 		}
 
-		// 3b. Inspect pg_constraint for uncovered inbound foreign keys.
-		fkIssues, err := checkInboundForeignKeys(ctx, a.pool, entity)
+		// 3b. Inspect pg_constraint for uncovered inbound foreign keys (including transitive cascades).
+		fkIssues, err := checkInboundForeignKeys(ctx, a.pool, schema, tableOID, entity)
 		if err != nil {
 			return nil, fmt.Errorf("check foreign keys for %q: %w", entity.Table, err)
 		}
@@ -126,16 +131,16 @@ func (a *Adapter) PreflightEntity(ctx context.Context, entity policy.EntityPolic
 	return issues, nil
 }
 
-func lookupTableOID(ctx context.Context, pool *pgxpool.Pool, table string) (uint32, bool, error) {
+func lookupTableOID(ctx context.Context, db dbQuerier, schema, table string) (uint32, bool, error) {
 	var oid uint32
-	err := pool.QueryRow(ctx, `
+	err := db.QueryRow(ctx, `
 		SELECT c.oid
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relname = $1
-		  AND n.nspname = current_schema()
+		  AND n.nspname = $2
 		  AND c.relkind IN ('r', 'p')
-	`, table).Scan(&oid)
+	`, table, schema).Scan(&oid)
 	if err == pgx.ErrNoRows {
 		return 0, false, nil
 	}
@@ -260,74 +265,123 @@ func checkTimestampColumn(entityName, tableName, colName string, cols map[string
 	return nil
 }
 
-func checkInboundForeignKeys(ctx context.Context, pool *pgxpool.Pool, entity policy.EntityPolicy) ([]adapter.Issue, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT
-			c.conname,
-			ref_ns.nspname AS referencing_schema,
-			ref_tbl.relname AS referencing_table,
-			COALESCE(array_agg(ref_att.attname::text ORDER BY u.ord), '{}') AS referencing_columns,
-			c.confdeltype::text AS delete_action
-		FROM pg_constraint c
-		JOIN pg_class target_tbl ON target_tbl.oid = c.confrelid
-		JOIN pg_namespace target_ns ON target_ns.oid = target_tbl.relnamespace
-		JOIN pg_class ref_tbl ON ref_tbl.oid = c.conrelid
-		JOIN pg_namespace ref_ns ON ref_ns.oid = ref_tbl.relnamespace
-		LEFT JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
-		LEFT JOIN pg_attribute ref_att ON ref_att.attrelid = c.conrelid AND ref_att.attnum = u.attnum
-		WHERE c.contype = 'f'
-		  AND target_tbl.relname = $1
-		  AND target_ns.nspname = current_schema()
-		GROUP BY c.oid, c.conname, ref_ns.nspname, ref_tbl.relname, c.confdeltype
-		ORDER BY ref_tbl.relname, c.conname
-	`, entity.Table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
+func checkInboundForeignKeys(ctx context.Context, pool *pgxpool.Pool, rootSchema string, rootOID uint32, entity policy.EntityPolicy) ([]adapter.Issue, error) {
 	coveredChildren := make(map[string]bool, len(entity.Children))
 	for _, child := range entity.Children {
-		coveredChildren[child.Table+"."+child.ForeignKeyColumn] = true
+		coveredChildren[rootSchema+"."+child.Table+"."+child.ForeignKeyColumn] = true
 	}
 
+	type queueNode struct {
+		oid    uint32
+		schema string
+		table  string
+		isRoot bool
+	}
+
+	visited := map[uint32]bool{rootOID: true}
+	queue := []queueNode{{
+		oid:    rootOID,
+		schema: rootSchema,
+		table:  entity.Table,
+		isRoot: true,
+	}}
+
 	var issues []adapter.Issue
-	for rows.Next() {
-		var fk inboundFK
-		if err := rows.Scan(
-			&fk.ConstraintName,
-			&fk.ReferencingSchema,
-			&fk.ReferencingTable,
-			&fk.ReferencingColumns,
-			&fk.DeleteAction,
-		); err != nil {
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+
+		rows, err := pool.Query(ctx, `
+			SELECT
+				c.conname,
+				c.conrelid,
+				ref_ns.nspname AS referencing_schema,
+				ref_tbl.relname AS referencing_table,
+				COALESCE(array_agg(ref_att.attname::text ORDER BY u.ord), '{}') AS referencing_columns,
+				c.confdeltype::text AS delete_action
+			FROM pg_constraint c
+			JOIN pg_class ref_tbl ON ref_tbl.oid = c.conrelid
+			JOIN pg_namespace ref_ns ON ref_ns.oid = ref_tbl.relnamespace
+			LEFT JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
+			LEFT JOIN pg_attribute ref_att ON ref_att.attrelid = c.conrelid AND ref_att.attnum = u.attnum
+			WHERE c.contype = 'f'
+			  AND c.confrelid = $1
+			GROUP BY c.oid, c.conname, c.conrelid, ref_ns.nspname, ref_tbl.relname, c.confdeltype
+			ORDER BY ref_tbl.relname, c.conname
+		`, curr.oid)
+		if err != nil {
 			return nil, err
 		}
 
-		if fk.DeleteAction == "c" {
-			continue
+		type fkRow struct {
+			inboundFK
+			referencingOID uint32
 		}
-
-		if len(fk.ReferencingColumns) == 1 && coveredChildren[fk.ReferencingTable+"."+fk.ReferencingColumns[0]] {
-			continue
+		var fks []fkRow
+		for rows.Next() {
+			var fk fkRow
+			if err := rows.Scan(
+				&fk.ConstraintName,
+				&fk.referencingOID,
+				&fk.ReferencingSchema,
+				&fk.ReferencingTable,
+				&fk.ReferencingColumns,
+				&fk.DeleteAction,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			fks = append(fks, fk)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 
-		issues = append(issues, adapter.Issue{
-			Entity:     entity.Name,
-			Table:      fk.ReferencingTable,
-			Column:     strings.Join(fk.ReferencingColumns, ", "),
-			Constraint: fk.ConstraintName,
-			Kind:       adapter.IssueUncoveredForeignKey,
-			Message: fmt.Sprintf(
-				"inbound foreign key (%s) on %s(%s) references %s without ON DELETE CASCADE and is not listed in children",
-				fkDeleteActionName(fk.DeleteAction),
-				fk.ReferencingTable,
-				strings.Join(fk.ReferencingColumns, ", "),
-				entity.Table,
-			),
-		})
+		for _, fk := range fks {
+			if fk.DeleteAction == "c" {
+				if !visited[fk.referencingOID] {
+					visited[fk.referencingOID] = true
+					queue = append(queue, queueNode{
+						oid:    fk.referencingOID,
+						schema: fk.ReferencingSchema,
+						table:  fk.ReferencingTable,
+					})
+				}
+				continue
+			}
+
+			if curr.isRoot && len(fk.ReferencingColumns) == 1 &&
+				coveredChildren[fk.ReferencingSchema+"."+fk.ReferencingTable+"."+fk.ReferencingColumns[0]] {
+				if !visited[fk.referencingOID] {
+					visited[fk.referencingOID] = true
+					queue = append(queue, queueNode{
+						oid:    fk.referencingOID,
+						schema: fk.ReferencingSchema,
+						table:  fk.ReferencingTable,
+					})
+				}
+				continue
+			}
+
+			issues = append(issues, adapter.Issue{
+				Entity:     entity.Name,
+				Table:      fk.ReferencingTable,
+				Column:     strings.Join(fk.ReferencingColumns, ", "),
+				Constraint: fk.ConstraintName,
+				Kind:       adapter.IssueUncoveredForeignKey,
+				Message: fmt.Sprintf(
+					"inbound foreign key (%s) on %s(%s) references %s without ON DELETE CASCADE and is not listed in children",
+					fkDeleteActionName(fk.DeleteAction),
+					fk.ReferencingTable,
+					strings.Join(fk.ReferencingColumns, ", "),
+					curr.table,
+				),
+			})
+		}
 	}
-	return issues, rows.Err()
+	return issues, nil
 }
 
 func fkDeleteActionName(code string) string {
