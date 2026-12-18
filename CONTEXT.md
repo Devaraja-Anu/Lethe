@@ -224,12 +224,17 @@ Per contributor guidelines, the project owner hand-writes high-risk core compone
 - **Scale Proof & Batch Pause:** [engine/run.go](file:///C:/Programming/Projects/Lethe/engine/run.go) (`RunOptions.BatchPause`, `--batch-pause`), [adapter/postgres/hardening_test.go](file:///C:/Programming/Projects/Lethe/adapter/postgres/hardening_test.go) (`TestHardening_MillionRows` — 490,000 of 1,000,000 rows deleted in 9.77s), and [README.md](file:///C:/Programming/Projects/Lethe/README.md) (Required Indexes & Scale Tuning).
 - **Least-Privilege Role & PG Matrix:** [README.md](file:///C:/Programming/Projects/Lethe/README.md) documents `lethe_runner` minimum grants and supported PostgreSQL versions (15–17); [.github/workflows/ci.yml](file:///C:/Programming/Projects/Lethe/.github/workflows/ci.yml) runs against `15-alpine`, `16-alpine`, and `17-alpine`.
 
+### Post-V1 Batch 4: Release Basics (Completed)
+- **License, Changelog & Release Automation:** [LICENSE](file:///C:/Programming/Projects/Lethe/LICENSE) (MIT), [CHANGELOG.md](file:///C:/Programming/Projects/Lethe/CHANGELOG.md), [.github/workflows/release.yml](file:///C:/Programming/Projects/Lethe/.github/workflows/release.yml) (cross-compiled binaries + `checksums.txt` on `v*.*.*` tags), and `lethe version` / `--version` in [cmd/lethe/main.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main.go).
+- **Compatibility Promise:** [README.md](file:///C:/Programming/Projects/Lethe/README.md) states backwards-compatibility guarantees for `version: 1` policies, SemVer Go API, and forward-only migrations.
+- **CLI Tests & Operations Guide:** [cmd/lethe/main_test.go](file:///C:/Programming/Projects/Lethe/cmd/lethe/main_test.go) (offline + live PostgreSQL CLI tests) and [OPERATIONS.md](file:///C:/Programming/Projects/Lethe/OPERATIONS.md) (scheduling, alerting, and partial-run recovery).
+
 ---
 
-## 4. Current Status: Post-V1 Backlog (Batch 3 Complete, Batch 4 Next)
+## 4. Current Status: All Post-V1 Batches (1–4) Complete
 
-- Batch 3 (Fit for Real Databases) is complete and passes all unit and live PostgreSQL integration tests (`go test -p 1 -count=1 ./...`).
-- Next up: **Batch 4 — Release Basics** (see [BACKLOG.md](file:///C:/Programming/Projects/Lethe/BACKLOG.md)).
+- Batches 1–4 are complete and pass all unit, CLI, and live PostgreSQL integration tests (`go test -p 1 -count=1 ./...`).
+- Ready to tag a release (e.g. `git tag v0.2.0`) when desired.
 
 ---
 

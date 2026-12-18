@@ -22,6 +22,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+var version = "dev"
+
 func main() {
 	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
@@ -65,6 +67,8 @@ func main() {
 			slog.Error("hold command failed", "error", err)
 			os.Exit(1)
 		}
+	case "version", "-v", "--version":
+		fmt.Printf("lethe %s\n", version)
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -86,6 +90,7 @@ Available Commands:
   validate      Validate policy file schema and run PostgreSQL preflight checks
   run           Execute retention dry-run (default) or mutation with --apply
   hold          Manage legal holds (add, list, release)
+  version       Print the Lethe CLI version
 
 Environment:
   DATABASE_URL  PostgreSQL connection string (overridden by --db)

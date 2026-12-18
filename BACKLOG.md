@@ -23,11 +23,11 @@ Must have: fit for real databases (Batch 3 — Done, unit and live PG integratio
 - [x] Proof it performs at scale: `TestHardening_MillionRows` (490k/1M rows deleted in 9.77s), required indexes documented in `README.md`, and `--batch-pause` / `RunOptions.BatchPause`.
 - [x] Documented minimum-privilege database role (`lethe_runner` grants in `README.md`) and supported Postgres versions (PG 15–17 CI matrix, PG 16 locally verified).
 
-Must have: release basics
+Must have: release basics (Batch 4 — Done, unit, CLI, and live PG integration tested)
 
-A license, tagged releases, a changelog and prebuilt binaries.
-A stated compatibility promise for the policy file, Go API and migrations.
-CLI tests and a short operations guide covering scheduling, alerting and what to do after a partial run.
+- [x] A license (`LICENSE` — MIT), tagged releases workflow (`.github/workflows/release.yml`), a changelog (`CHANGELOG.md`), `lethe version`/`--version`, and prebuilt cross-compiled binaries.
+- [x] A stated compatibility promise for the policy file, Go API, and migrations (`README.md`).
+- [x] CLI tests (`cmd/lethe/main_test.go`) and a short operations guide (`OPERATIONS.md`) covering scheduling, alerting, and partial-run recovery.
 
 ---
 

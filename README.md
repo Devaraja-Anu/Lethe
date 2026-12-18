@@ -93,7 +93,7 @@ Connection strings are passed via `--db` or `DATABASE_URL` (never stored in `pol
 | `lethe hold list [--entity <e>] [--all]` | List active holds (or `--all` for expired/released) |
 | `lethe hold release --id <hold_id>` | Release an active hold (`released_at = now()`) |
 
-See [POLICY.md](POLICY.md) for the complete `policy.yaml` specification and [schema/policy.schema.json](schema/policy.schema.json) for IDE autocompletion.
+See [POLICY.md](POLICY.md) for the complete `policy.yaml` specification, [schema/policy.schema.json](schema/policy.schema.json) for IDE autocompletion, and [OPERATIONS.md](OPERATIONS.md) for scheduling, alerting, and partial-run recovery.
 
 ---
 
@@ -178,6 +178,14 @@ GRANT SELECT, UPDATE (email, phone, name, anonymized_at) ON support_tickets TO l
 - **Locally verified:** PostgreSQL 16 (`postgres:16-alpine`).
 - **CI matrix:** PostgreSQL 15, 16, and 17 (`15-alpine`, `16-alpine`, `17-alpine`).
 - **Minimum required features:** `FOR UPDATE SKIP LOCKED`, `pg_try_advisory_lock`, `COUNT(*) FILTER`, `pg_constraint` catalog inspection, and metadata-only `ALTER TABLE ... ADD COLUMN` (PostgreSQL 12+ compatible; 15–17 tested).
+
+---
+
+## Compatibility Promise
+
+- **Policy File (`version: 1`):** All valid `version: 1` `policy.yaml` files remain backwards-compatible across `0.x` and `1.x` releases. Only additive optional fields may be introduced under `version: 1`; breaking schema or semantic changes require a new policy `version` (e.g. `version: 2`).
+- **Go Library API:** Follows [Semantic Versioning](https://semver.org/). During `v0.x`, exported option/result structs (`engine.RunOptions`, `hold.AddParams`, `audit.Record`) may gain additive fields while preserving existing function signatures where practical; breaking public API changes after `v1.0.0` require a major version bump. Packages under `internal/` are private.
+- **Database Migrations:** Embedded migrations are forward-only, additive, and safe to re-run. `lethe migrate` upgrades older Lethe schemas in place without altering existing `lethe_holds` or `lethe_audit` data, and `migrations.EnsureCompatible` refuses to run if the database schema version does not match the binary's `ExpectedSchemaVersion`.
 
 ---
 
